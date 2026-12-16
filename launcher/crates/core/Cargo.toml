@@ -16,7 +16,7 @@ sha2 = "0.11"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Graphics_Direct3D",
