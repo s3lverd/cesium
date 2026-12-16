@@ -1,0 +1,19 @@
+Additional Permission under GNU GPL version 3 section 7
+
+If you modify the Cesium launcher (`launcher/`) or any covered work under
+`launcher/`, by linking, combining, or embedding it with Microsoft Edge
+WebView2 SDK loader components (`WebView2Loader.dll`, `WebView2LoaderStatic.lib`,
+and the `webview2-com` / `webview2-com-sys` bindings) or the Microsoft Edge
+WebView2 Runtime (or a modified version of those libraries), containing parts
+covered by the terms of the Microsoft Edge WebView2 SDK License, the copyright
+holders of the Cesium launcher grant you additional permission to convey the
+resulting work.
+
+Corresponding Source for a non-source form of such a combination shall include
+the source code for the parts of the Cesium launcher used as well as that of
+the covered work, excluding the proprietary Microsoft Edge WebView2 SDK loader
+binaries.
+
+This exception applies only to the standalone launcher/installer crates under
+`launcher/` and does not alter the GPL-3.0-or-later license terms of the core
+Cesium runtime (`apps/cesium/`, `crates/`).

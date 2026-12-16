@@ -1,0 +1,1145 @@
+//! The card's memory as one budget for the whole layer: what the system
+//! allows, what the layer aims to stay under, and what each pool may be
+//! asked to give up for it.
+//!
+//! The system accounts a budget of the card's own memory to the process and
+//! does not refuse what goes past it: it moves the excess to the PC's
+//! memory, the card then reads it from there, and frames take seconds until
+//! the device is removed (two release runs on a card with a budget of
+//! 7.1 GB, as a Series S: 11.8 and 13.6 GB in use at the removal). Nothing
+//! of the title's sizes itself by the host's card (its budgets are constants
+//! by console), so the bound is the layer's to keep. `crate::hostmem` is
+//! the account of what each pool holds; this module is what is done with it.
+//!
+//! **The figures.** The system's budget and use ([`figures`]) are asked once
+//! a frame and held: every reader in a frame goes by the same figures, and
+//! a copy made on a title thread costs no call into the system. The launch
+//! may name a lower budget (`cesium run --card-budget`, [`ask`]): for a
+//! card other programs share, and for a run on a large card that is to
+//! behave as a small one.
+//!
+//! **The target** is the budget less a margin ([`Figures::target`]): the
+//! system's budget moves by hundreds of MB while a title runs, and what no
+//! pool names (the runtime's and the driver's own) grows with it. The layer
+//! aims to keep the use at or under the target.
+//!
+//! **The classes.** A pool is of one class ([`Class`]), which says what is
+//! done with it when the use nears the target, in this order:
+//! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
+//!   free space of the layer's heaps);
+//! - what can be placed in the PC's memory instead is placed there
+//!   ([`may_place`], asked when a copy is made);
+//! - the title's own demand is left to the title, which bounds it by its
+//!   stream budget: that budget stepped down while the world ran had the
+//!   title retry refused loads tens of thousands of times a frame and shed
+//!   slowly, so nothing here moves it; the player can ask for coarser
+//!   streamed textures (the texture detail, [`ask_texture_drop`]), and the
+//!   streaming pressure ([`Pressure`]) thins far textures first while the
+//!   pool refuses or the card is past its target, which the title then
+//!   streams by its own level choice;
+//! - the rest is required and is never refused.
+//!
+//! What was given up is counted in every build and said with the account's
+//! line ([`line`]).
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use crate::hostmem::Pool;
+
+/// What may be done with a pool's memory when the use nears the target
+/// (module comment), in the order it is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Class {
+    /// Held to save work, made again from what the title or the layer still
+    /// has: dropped first.
+    Cache = 0,
+    /// On the card for speed, with a variant in the PC's memory.
+    Placeable,
+    /// What the title streams, bounded by its own stream budget.
+    TitleDemand,
+    /// What the title's frame cannot do without.
+    Required,
+}
+
+/// Every class, in [`Class`]'s order, with its name in the line.
+pub(crate) const CLASSES: [(Class, &str); 4] = [
+    (Class::Cache, "cache"),
+    (Class::Placeable, "placeable"),
+    (Class::TitleDemand, "the title's streaming"),
+    (Class::Required, "required"),
+];
+
+/// The class of `pool`'s memory on the card. The streamed textures are two
+/// classes in one pool: the kept ones are a cache, counted apart by the
+/// caller (`crate::mips::kept_bytes`).
+pub(crate) fn class(pool: Pool) -> Class {
+    match pool {
+        Pool::Streamed | Pool::Geometry => Class::TitleDemand,
+        Pool::Copies | Pool::Bind => Class::Placeable,
+        Pool::Textures
+        | Pool::FedHeap
+        | Pool::RayTracing
+        | Pool::FrameGen
+        | Pool::Sharpen
+        | Pool::Upload
+        | Pool::ReadBack
+        | Pool::Diagnostics
+        | Pool::AliasPool => Class::Required,
+    }
+}
+
+/// The budget the launch asked for, in bytes; 0: the system's.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// The launch names a budget of the card's memory (`cesium run
+/// --card-budget`), in bytes: it takes the place of the system's where it
+/// is lower. Call before the title runs.
+pub fn ask(budget: Option<u64>) {
+    ASKED.store(budget.unwrap_or(0), Relaxed);
+    if let Some(b) = budget {
+        tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
+    }
+}
+
+/// The card's memory as the layer goes by it, in bytes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Figures {
+    /// The budget: the system's, or the launch's where that is lower.
+    pub(crate) budget: u64,
+    /// The system's own budget.
+    pub(crate) system: u64,
+    /// The card's own memory in use, by the system's count.
+    pub(crate) used: u64,
+}
+
+impl Figures {
+    /// What the layer aims to stay under: the budget less a thirty-second
+    /// of it, at least [`MARGIN_LEAST`].
+    pub(crate) fn target(&self) -> u64 {
+        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+    }
+
+    /// The free space the streamed textures' heaps are held at while the
+    /// use is near the target (`crate::mips` `Store::trim`): what the
+    /// textures of the next frames take with no heap made. A sixteenth of
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    pub(crate) fn reserve(&self) -> u64 {
+        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+    }
+}
+
+/// The least margin between the budget and the target. (A sixteenth of the
+/// budget, at least 256 MB, held a 6 GB card at 4.7-4.8 GB of a budget of
+/// 5226 MB that never moved, with streamed textures thinned for want of
+/// room.)
+const MARGIN_LEAST: u64 = 160 << 20;
+/// The bounds of [`Figures::reserve`].
+const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_MOST: u64 = 1 << 30;
+
+/// How long figures are held when no frame begins (a load).
+const HELD: Duration = Duration::from_millis(50);
+
+/// The last look at the system: the frame and the time of it, what it
+/// gave, and the bytes of the streamed textures' heaps then.
+struct Look {
+    frame: u64,
+    at: Option<Instant>,
+    figures: Option<Figures>,
+    heaps: u64,
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+
+/// The card's room under the target at the last look, with the count of
+/// looks it is from, in one word ([`room`]): the count in the high 32 bits,
+/// the room in the low 32 in [`ROOM_UNIT`]s, [`NO_FIGURES`] where the system
+/// reports none. One word, so a reader never pairs one look's count with
+/// another look's room: two words, however ordered, let a reader take the
+/// count of one look and the room of the next. Before a look: count 0, no
+/// figures.
+static ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+/// The room's unit in [`ROOM_LOOK`]: the pager's own (it counts its use in
+/// 64 KiB). A room is rounded down to it, never up past what the look gave.
+const ROOM_UNIT: u64 = 64 << 10;
+const NO_FIGURES: u32 = u32::MAX;
+
+/// A look that gave `room` (`None`: no figures), published in `word` in one
+/// store with the next count of looks (wrapping at 32 bits; a count is only
+/// compared with another for change).
+fn publish_room(word: &AtomicU64, room: Option<u64>) {
+    let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
+    let _ = word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
+        Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
+    });
+}
+
+/// The count of looks and the room (`None`: no figures) in `word`, both of
+/// one look ([`publish_room`]).
+fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
+    let w = word.load(std::sync::atomic::Ordering::Acquire);
+    let units = w as u32;
+    (w >> 32, (units != NO_FIGURES).then(|| u64::from(units) * ROOM_UNIT))
+}
+
+/// The card's room under the target as of the last look ([`ROOM_LOOK`]),
+/// `None` where the system reports no figures, with the count of looks it
+/// is from: without a look, for a caller under a lock of the title's, which
+/// a look (this module's lock, the system's figures, the heaps' count)
+/// must not be taken under (`crate::pager`'s loan). The room is the card's
+/// free memory under the target past everything on it now, whoever's.
+pub(crate) fn room() -> (u64, Option<u64>) {
+    read_room(&ROOM_LOOK)
+}
+
+/// A look at the card that gave `room` (`None`: no figures), for tests.
+#[cfg(test)]
+pub(crate) fn set_room(room: Option<u64>) {
+    publish_room(&ROOM_LOOK, room);
+}
+
+/// The figures of this frame and the streamed textures' heaps' bytes at the
+/// look that gave them; the system is asked at the first call of a frame
+/// (and after [`HELD`] where none begins). `None`: the system reports none,
+/// or no host is made yet (the frame line's telemetry asks too, and must
+/// not make one).
+fn look() -> (Option<Figures>, u64) {
+    // Before the look is kept: a later caller with a host gets its own.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return (None, 0);
+    };
+    let frame = crate::frame::current();
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+        return (l.figures, l.heaps);
+    }
+    let asked = ASKED.load(Relaxed);
+    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
+        budget: if asked == 0 { system } else { system.min(asked) },
+        system,
+        used,
+    });
+    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+    PLACED_SINCE.store(0, Relaxed);
+    (l.frame, l.at) = (frame, Some(Instant::now()));
+    add(LOOKS, 1);
+    if l.figures.is_some_and(|f| f.used > f.target()) {
+        add(LOOKS_OVER, 1);
+    }
+    (l.figures, l.heaps)
+}
+
+/// The card's memory as the layer goes by it this frame; `None`: the
+/// system reports no figures.
+pub(crate) fn figures() -> Option<Figures> {
+    look().0
+}
+
+/// Last available sample for logging. Calling look here could refresh the
+/// budget and reset the allocation counters just to produce a report.
+pub(crate) fn last_figures() -> Option<Figures> {
+    LOOK.try_lock().ok()?.figures
+}
+
+/// The texture detail the player asked for (`cesium_game` `settings.rs`
+/// `Target::TextureDetail`): how many levels below the title's choice every
+/// streamed texture is asked for, 0 to 2. The title's own band choice is
+/// replaced whole by one that takes this many bands off its answer
+/// (`apps/cesium` `hooks.rs` `stream_band`); the title then drops the
+/// levels through its own jobs and sets its own views. Textures loaded
+/// whole with their resource have no bands and keep every level.
+static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title's band choice is the layer's (`stream_band` placed).
+static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The player's texture detail: `levels` below the title's choice.
+pub fn ask_texture_drop(levels: u32) {
+    let levels = levels.min(MOST_TEXTURE_DROP);
+    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
+        tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
+    }
+}
+
+/// The most levels [`ask_texture_drop`] takes: the bands are four, and the
+/// coarsest stays.
+const MOST_TEXTURE_DROP: u32 = 2;
+
+/// The levels below the title's choice; read at every band the title
+/// chooses.
+pub fn texture_drop() -> u32 {
+    TEXTURE_DROP.load(Relaxed) as u32
+}
+
+/// The levels below the title's choice for a texture the title put in
+/// `band` (0 the coarsest, 3 the finest and nearest): the player's texture
+/// detail, or the streaming pressure's where that asks for more
+/// ([`Pressure`]). Called at every band the title chooses; the pressure is
+/// stepped by the frame ([`pressure_tick`]), not here: the title chooses
+/// bands only when it looks at a texture again, which may be seldom.
+pub fn band_drop(band: u32) -> u32 {
+    BAND_CALLS.fetch_add(1, Relaxed);
+    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+}
+
+/// Bands chosen since the start, for the pressure's periodic line.
+static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The levels the streaming pressure `level` takes off a texture in `band`:
+/// the farthest bands first, the nearest last, so what is in front of the
+/// camera keeps its detail longest.
+///
+/// | level | bands 0-1 (far) | band 2 | band 3 (near) |
+/// |-------|-----------------|--------|---------------|
+/// | 0     | 0               | 0      | 0             |
+/// | 1     | 1               | 0      | 0             |
+/// | 2     | 1               | 1      | 0             |
+/// | 3     | 2               | 1      | 1             |
+/// | 4     | 2               | 2      | 2             |
+pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
+    let far = band <= 1;
+    match level {
+        0 => 0,
+        1 => u32::from(far),
+        2 => u32::from(band <= 2),
+        3 => 1 + u32::from(far),
+        _ => MOST_TEXTURE_DROP,
+    }
+}
+
+/// The streaming pressure: how far the streamed textures are thinned below
+/// the title's choice, by distance ([`adaptive_drop`]), so the title's
+/// streamed pool and the card hold what is near and needed now.
+///
+/// The title's streaming is sized for a console's memory. On a small card
+/// its pool fills, and the title then retries the loads refused at the
+/// pool's budget without end: tens of millions of refusals a minute, each
+/// under its pager's lock, the CPU spent on them and the refused models
+/// (roads, faces) and their lighting left out (#3080). Thinning far textures
+/// gives that room back to what is near, which the title then streams by its
+/// own jobs; its own priorities and prefetch by motion stay its own.
+///
+/// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
+/// with refusals at the pool's budget or the card's use past its target;
+/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
+/// under nine tenths of its budget, the card under its target), the calm
+/// asked for doubling each time a lowering is undone soon after
+/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
+/// stays at level 0: nothing changes there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pressure {
+    pub(crate) level: u32,
+    /// Frames in a row under pressure, and calm.
+    hot: u32,
+    calm: u32,
+    /// Lowerings undone soon after, which lengthen the calm asked for.
+    bounces: u32,
+    /// Frames since the last lowering (saturating).
+    since_lower: u32,
+}
+
+/// One frame's figures for [`Pressure::step`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sample {
+    /// Hand-outs refused at the pool's budget or for room since the last step.
+    pub(crate) refused: u64,
+    /// The pool's use in thousandths of its budget.
+    pub(crate) pool_milli: u64,
+    /// The card's use is past the layer's target.
+    pub(crate) card_over: bool,
+}
+
+pub(crate) const MOST_PRESSURE: u32 = 4;
+/// The most the card past its target raises the pressure to (far and middle
+/// bands thinned, the nearest whole).
+const CARD_OVER_MOST: u32 = 2;
+const RAISE_FRAMES: u32 = 8;
+const LOWER_FRAMES: u32 = 450;
+const BOUNCE_FRAMES: u32 = 300;
+const MOST_BOUNCES: u32 = 3;
+
+impl Default for Pressure {
+    fn default() -> Self {
+        Self::NEW
+    }
+}
+
+impl Pressure {
+    /// At level 0, with no lowering behind it.
+    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+
+    /// Steps by one frame's figures; the new level if it changed.
+    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+        self.since_lower = self.since_lower.saturating_add(1);
+        // The card past its target raises only to CARD_OVER_MOST and holds
+        // there: much of its use is no streamed texture's (the runtime's,
+        // the title's targets and geometry), and thinning the near ones for
+        // it would leave them blurred for good. Refusals raise to the top.
+        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
+        let pressed = s.refused > 0 || card_pressed;
+        if pressed {
+            self.calm = 0;
+            self.hot += 1;
+            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
+                self.hot = 0;
+                if self.since_lower <= BOUNCE_FRAMES {
+                    self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                }
+                self.level += 1;
+                return Some(self.level);
+            }
+            return None;
+        }
+        self.hot = 0;
+        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
+            // Full but taking what it asks: hold.
+            self.calm = 0;
+            return None;
+        }
+        self.calm += 1;
+        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
+            self.calm = 0;
+            self.level -= 1;
+            self.since_lower = 0;
+            if self.level == 0 {
+                self.bounces = self.bounces.saturating_sub(1);
+            }
+            return Some(self.level);
+        }
+        None
+    }
+}
+
+/// [`Pressure::level`], read at every band.
+static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+/// The frame the pressure was last stepped in.
+static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The pressure and the refusal count at its last step.
+static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+
+/// Steps the pressure once for the title's frame `frame`; called as the
+/// frame begins (`crate::frame`). A second call for the same frame does
+/// nothing.
+pub(crate) fn pressure_tick(frame: u64) {
+    let last = PRESSURE_FRAME.load(Relaxed);
+    if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
+    let Ok(mut g) = PRESSURE.try_lock() else { return };
+    let (p, seen) = &mut *g;
+    let refused = refused_total.saturating_sub(*seen);
+    *seen = refused_total;
+    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
+    if frame % 600 == 0 {
+        tracing::debug!(
+            level = p.level,
+            pool_mb = used >> 20,
+            budget_mb = budget >> 20,
+            refused,
+            card_over,
+            bands = BAND_CALLS.load(Relaxed),
+            "streaming pressure"
+        );
+    }
+    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        tracing::info!(
+            level,
+            pool_mb = used >> 20,
+            budget_mb = budget >> 20,
+            refused,
+            card_over,
+            "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
+             chooses); the nearest keep their detail longest"
+        );
+    }
+}
+
+/// The streaming pressure's level now, for the menu and the panel.
+pub fn pressure_level() -> u32 {
+    PRESSURE_LEVEL.load(Relaxed) as u32
+}
+
+/// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
+pub fn texture_drop_placed() {
+    TEXTURE_DROP_PLACED.store(true, Relaxed);
+}
+
+/// The texture detail's line for the menu: empty when it takes effect.
+pub fn texture_drop_status() -> String {
+    if TEXTURE_DROP_PLACED.load(Relaxed) {
+        String::new()
+    } else {
+        cesium_core::i18n::text("status.texture_drop_inactive").to_owned()
+    }
+}
+
+/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
+/// what those heaps grew by since the frame's look, stays at or under the
+/// target. With no figures, they may.
+pub(crate) fn may_grow(bytes: u64) -> bool {
+    let (Some(f), at_look) = look() else { return true };
+    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+    f.used + grown + bytes <= f.target()
+}
+
+/// Whether a copy of title memory of `bytes` may be made in the card's
+/// memory instead of the PC's (`crate::shadow`): with it the use stays
+/// under four fifths of the budget. Copies are made as the world loads,
+/// before its textures and targets are on the card: the fifth is theirs.
+/// With no figures, it may. What was allowed since the frame's look is
+/// counted with the use: a load makes many copies between two looks.
+pub(crate) fn may_place(bytes: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    if may {
+        PLACED_SINCE.fetch_add(bytes, Relaxed);
+    }
+    may
+}
+
+/// Whether the host copies of the title's alias pool share memory as the
+/// title's resources share pages (`crate::poolheap`), as far as is known
+/// now: on a UMA host (its card memory is the system's), on a card whose
+/// budget is under [`share_under`], and from the first placement of the pool
+/// whose members need it ([`share_pool_of`]). Sharing saves memory and
+/// nothing else, so a card with room keeps a host copy of its own for each
+/// resource. `CESIUM_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or
+/// `false`/`off`/`no`) says it for the run, whatever the card.
+pub(crate) fn share_pool() -> bool {
+    share_pool_why().is_some()
+}
+
+/// As [`share_pool`], with the reason.
+pub(crate) fn share_pool_why() -> Option<&'static str> {
+    by_card().or_else(|| BY_NEED.get().copied())
+}
+
+/// Why the pool shares by the card alone ([`share_decision`]), if it does.
+fn by_card() -> Option<&'static str> {
+    // By the first figures there are, and then for the run: the budget
+    // moves while the title runs, and a pool laid out is not taken apart.
+    static DECIDED: std::sync::OnceLock<Option<&str>> = std::sync::OnceLock::new();
+    if let Some(&why) = DECIDED.get() {
+        return why;
+    }
+    let asked = share_asked();
+    // The look at the system is taken only when nothing above it decides.
+    let uma = asked.is_none() && crate::host::is_uma_if_ready();
+    let budget = if asked.is_none() && !uma { figures().map(|f| f.budget) } else { None };
+    let decision = share_decision(asked, uma, budget, crate::host::on_wine())?;
+    *DECIDED.get_or_init(|| {
+        match decision.source {
+            ShareSource::Override => tracing::info!(
+                "alias pool: host memory sharing {} (CESIUM_ALIAS_SHARE set)",
+                if decision.share { "on" } else { "off" }
+            ),
+            ShareSource::Uma => {
+                tracing::info!("alias pool: host memory sharing on (UMA host); CESIUM_ALIAS_SHARE=0 turns it off");
+            }
+            ShareSource::Budget { budget, threshold } => tracing::info!(
+                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}){}; \
+                 CESIUM_ALIAS_SHARE=1 or 0 sets it",
+                if decision.share { "on" } else { "off" },
+                budget >> 20,
+                threshold >> 20,
+                crate::host::on_wine(),
+                // Whether a pool of any size would share here by its need:
+                // the line of its layout then says the opposite of "off".
+                if !decision.share && shares_by_need(may_share_by_need(), budget, u64::MAX).is_some() {
+                    format!("; a pool whose members would take over {SHARE_OVER}% of that budget still shares")
+                } else {
+                    String::new()
+                }
+            ),
+        }
+        decision.share.then(|| decision.source.why())
+    })
+}
+
+/// What `CESIUM_ALIAS_SHARE` says, if anything.
+fn share_asked() -> Option<bool> {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("CESIUM_ALIAS_SHARE").as_deref()));
+    *ASKED
+}
+
+/// Whether [`share_pool`] may still become true by what a placement of the
+/// pool needs ([`share_pool_of`]): only there is a placement's need worked
+/// out before its members get memory of their own. A discrete NVIDIA card's
+/// on Windows' own driver: no other was measured sharing above
+/// [`share_under`]. Not before there are figures to go by.
+pub(crate) fn may_share_by_need() -> bool {
+    // Asked for every member placed while the pool does not share; the
+    // card is the same one for the run.
+    static NVIDIA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    share_asked().is_none()
+        && figures().is_some()
+        && !crate::host::on_wine()
+        && crate::host::host().is_some_and(|h| *NVIDIA.get_or_init(|| h.is_discrete_nvidia()))
+}
+
+/// Whether the members of a placement of the pool share memory, whose host
+/// copies come to `own` bytes with memory of their own each: the reason, if
+/// they do. Asked once for a placement, before any host copy of it is made.
+/// Once one shares, every later one does. `budget`: the card's
+/// ([`figures`]), as the caller read it for the line it logs, so the line
+/// and the decision go by one figure.
+pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static str> {
+    share_pool_why().or_else(|| {
+        let why = shares_by_need(may_share_by_need(), budget?, own)?;
+        Some(*BY_NEED.get_or_init(|| why))
+    })
+}
+
+/// Set by the first placement of the pool that shares by its need
+/// ([`share_pool_of`]).
+static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// [`share_pool_of`]'s rule past the card's own ([`share_decision`]): why a
+/// pool shares whose members come to `own` bytes with memory of their own
+/// each, on a card with `budget`. `by_need`: the card is one whose pool
+/// shares by what it needs ([`may_share_by_need`]). Only under
+/// [`SHARE_BY_NEED_UNDER`]: a card above it has room for the pool.
+fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
+    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget / 100 * SHARE_OVER)
+        .then_some("memory of their own each would take too much of the card's budget")
+}
+
+/// What decided [`share_pool`], for the log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareSource {
+    /// `CESIUM_ALIAS_SHARE`.
+    Override,
+    /// The host is UMA.
+    Uma,
+    /// The card's budget against the threshold, both in bytes.
+    Budget { budget: u64, threshold: u64 },
+}
+
+impl ShareSource {
+    /// The reason in words, for the line of the pool's layout
+    /// (`crate::poolheap`).
+    fn why(self) -> &'static str {
+        match self {
+            ShareSource::Override => "CESIUM_ALIAS_SHARE",
+            ShareSource::Uma => "the card's memory is the system's",
+            ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
+            ShareSource::Budget { .. } => "the card's budget is under 10 GB",
+        }
+    }
+}
+
+/// [`share_pool`]'s answer and what decided it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShareDecision {
+    share: bool,
+    source: ShareSource,
+}
+
+/// [`share_pool`]'s rule, in the order it applies: the override, then a UMA
+/// host, then the card's `budget` against [`share_under`]. `None` when only
+/// the budget could decide and there are no figures yet.
+fn share_decision(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: bool) -> Option<ShareDecision> {
+    if let Some(share) = asked {
+        return Some(ShareDecision { share, source: ShareSource::Override });
+    }
+    if uma {
+        return Some(ShareDecision { share: true, source: ShareSource::Uma });
+    }
+    let budget = budget?;
+    let threshold = share_under(wine);
+    Some(ShareDecision { share: budget < threshold, source: ShareSource::Budget { budget, threshold } })
+}
+
+/// Whether the small host copies are packed into heaps they share
+/// (`crate::copyheaps`): on an AMD card whose budget is under
+/// [`SHARE_UNDER`], on Windows ([`packs_on`]), where a committed buffer of
+/// 64 KiB takes 256 KiB. Packing saves memory and nothing else, so other
+/// cards make each copy committed. `CESIUM_PACK_COPIES=1` or `0` says it for
+/// the run, whatever the card.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| pack_copies_asked(std::env::var("CESIUM_PACK_COPIES").ok().as_deref()));
+    // By the first figures there are, and then for the run, as
+    // [`share_pool`].
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| {
+                packs_on(crate::host::host().is_some_and(|h| h.is_amd()), crate::host::on_wine(), f.budget)
+            })
+        }),
+    })
+}
+
+/// What `CESIUM_PACK_COPIES`'s value `value` asks for: `1` packs, `0` does
+/// not, and anything else (unset or not text included) leaves it to the
+/// card. The spaces around the word are gone first: cmd keeps the one after
+/// `set CESIUM_PACK_COPIES=1 && ...`, which would otherwise read as the card's
+/// rule. No other word is taken, as before (`on` included).
+fn pack_copies_asked(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
+/// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
+/// vkd3d-proton, whose small committed buffers were not measured, so there
+/// each copy stays committed (`CESIUM_PACK_COPIES=1` still packs them).
+fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
+    amd && !wine && budget < SHARE_UNDER
+}
+
+/// Parses `CESIUM_ALIAS_SHARE` using the shared switch words (case-insensitive,
+/// surrounding whitespace ignored). Blank or unrecognised values return `None`
+/// so the automatic budget rule applies ([`share_under`]).
+fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match cesium_core::switch::word_in("CESIUM_ALIAS_SHARE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// The budget under which the AMD card's small host copies are packed
+/// ([`pack_copies`]) and, on native Windows, the alias pool's host copies
+/// share memory ([`share_pool`]): as a Series S, with a host copy each, the
+/// layer held 9.4 to 9.7 GB on the card. (The system's budget is under the
+/// card's size: a card of 10 GB has about 9.)
+const SHARE_UNDER: u64 = 10 << 30;
+
+/// The budget under which the alias pool's host copies share memory under
+/// Wine ([`share_pool`]). Native Windows keeps [`SHARE_UNDER`]. A budget is
+/// under its card's size, so a card of 16 GB is under this line and shares.
+const SHARE_UNDER_WINE: u64 = 16 << 30;
+
+/// The percentage of the budget past which the members of the alias pool
+/// share memory on a larger card ([`shares_by_need`]). Lowered to 20% so
+/// 12 GB cards at 1440p (~22% unshared alias pool) share cleanly in ~716 MB
+/// instead of burning ~2.5 GB VRAM.
+const SHARE_OVER: u64 = 20;
+
+/// The budget from which the alias pool no longer shares by what it needs
+/// ([`shares_by_need`]). A budget is under its card's size, so a card of
+/// 16 GB is under this line and one of 20 GB or more is not. Sharing by need
+/// was measured at budgets of 11 to 12 GB. On a card of 24 GB the pool at
+/// native 4K as a Series X comes to a quarter of the budget, give or take
+/// what else is on the card at that moment: by [`SHARE_OVER`] alone it would
+/// share in one run and not in the next, on a card with room either way.
+const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
+
+/// The budget under which the alias pool's host copies share memory.
+fn share_under(wine: bool) -> u64 {
+    if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+}
+
+/// The bytes [`may_place`] allowed since the last look at the system.
+static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+
+// What was given up and what went past the target, since the last line.
+const LOOKS: usize = 0;
+const LOOKS_OVER: usize = 1;
+/// Kept textures dropped for the target, and their bytes.
+pub(crate) const KEPT_DROPPED: usize = 2;
+pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
+/// Textures placed in a heap made past the target (no room in the heaps
+/// there were), and textures larger than a heap, given one of their own.
+pub(crate) const PAST_TARGET: usize = 4;
+pub(crate) const OWN_HEAP: usize = 5;
+/// Streamed textures placed; those of them placed on 4 KiB, and the bytes
+/// that took less than the default alignment would have
+/// (`crate::texheap`).
+pub(crate) const PLACED: usize = 6;
+pub(crate) const PLACED_SMALL: usize = 7;
+pub(crate) const PLACED_SMALL_SAVED: usize = 8;
+const COUNTS: usize = 9;
+
+static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// Counts `n` of `what` (one of the constants above).
+pub(crate) fn add(what: usize, n: u64) {
+    COUNT[what].fetch_add(n, Relaxed);
+}
+
+/// The budget's part of the account's line (`crate::hostmem` `line`), with
+/// `kept` bytes of kept textures and the account `a`; the counts are since
+/// the last call.
+pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+    let mb = |b: u64| b >> 20;
+    let Some(f) = figures() else {
+        return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
+    };
+    let mut by = [0u64; CLASSES.len()];
+    for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
+        by[class(pool) as usize] += bytes;
+    }
+    // The kept textures are the streamed pool's cache; the heaps' free
+    // space is nobody's.
+    let kept = kept.min(by[Class::TitleDemand as usize]);
+    by[Class::TitleDemand as usize] -= kept;
+    by[Class::Cache as usize] += kept + a.free[crate::hostmem::Place::Card as usize];
+    let named: u64 = by.iter().sum();
+    by[Class::Required as usize] += f.used.saturating_sub(named);
+    let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
+    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+        format!(
+            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            mb(crate::texheap::block()),
+            mb(all.saturating_sub(pooled))
+        )
+    });
+    format!(
+        "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
+         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
+         placed {} on 4 KiB, {} MB less than at 64 KiB",
+        mb(f.target()),
+        mb(f.budget),
+        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if f.used > f.target() { "over" } else { "under" },
+        mb(f.used.abs_diff(f.target())),
+        c[LOOKS_OVER],
+        c[LOOKS],
+        c[KEPT_DROPPED],
+        mb(c[KEPT_DROPPED_BYTES]),
+        c[PAST_TARGET],
+        c[OWN_HEAP],
+        c[PLACED],
+        c[PLACED_SMALL],
+        mb(c[PLACED_SMALL_SAVED]),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    use super::*;
+
+    #[test]
+    fn a_look_is_read_with_its_own_room() {
+        let word = AtomicU64::new(NO_FIGURES as u64);
+        assert_eq!(read_room(&word), (0, None));
+        publish_room(&word, Some(300 << 20));
+        assert_eq!(read_room(&word), (1, Some(300 << 20)));
+        // Rounded down to the pager's 64 KiB, never up past what was seen.
+        publish_room(&word, Some((1 << 20) + 1));
+        assert_eq!(read_room(&word), (2, Some(1 << 20)));
+        publish_room(&word, None);
+        assert_eq!(read_room(&word), (3, None));
+        // More room than the word holds: the most it holds, still a room.
+        publish_room(&word, Some(u64::MAX));
+        assert_eq!(read_room(&word), (4, Some(u64::from(NO_FIGURES - 1) * ROOM_UNIT)));
+        // The count wraps at 32 bits.
+        word.store((0xFFFF_FFFF << 32) | u64::from(NO_FIGURES), Relaxed);
+        publish_room(&word, Some(ROOM_UNIT));
+        assert_eq!(read_room(&word), (0, Some(ROOM_UNIT)));
+    }
+
+    /// The room of the look with `count`, for the race test: a function of
+    /// the count, so a read that pairs one look's count with another's room
+    /// shows.
+    fn room_of(count: u64) -> u64 {
+        (count % 4093 + 1) * ROOM_UNIT
+    }
+
+    /// Review on #2203: a reader must never take one look's count with
+    /// another look's room. A writer publishes looks whose room is a
+    /// function of their count while readers on other threads check every
+    /// read against it; one word leaves no state between a look's room and
+    /// its count for a reader to fall into.
+    #[test]
+    fn a_reader_never_pairs_one_looks_count_with_anothers_room() {
+        static WORD: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+        static READING: AtomicUsize = AtomicUsize::new(0);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let (mut reads, mut last) = (0u64, 0u64);
+                    loop {
+                        let (count, room) = read_room(&WORD);
+                        reads += 1;
+                        if reads == 1 {
+                            READING.fetch_add(1, Relaxed);
+                        }
+                        if count == 0 {
+                            assert_eq!(room, None, "before the first look");
+                        } else {
+                            assert_eq!(room, Some(room_of(count)), "look {count} read with another look's room");
+                        }
+                        assert!(count >= last, "a look read before one already read");
+                        last = count;
+                        if DONE.load(Relaxed) {
+                            break reads;
+                        }
+                    }
+                })
+            })
+            .collect();
+        // The looks start once every reader has read: on a loaded machine the
+        // writer could otherwise publish them all before any reader ran.
+        while READING.load(Relaxed) < readers.len() {
+            std::thread::yield_now();
+        }
+        for count in 1..=200_000 {
+            publish_room(&WORD, Some(room_of(count)));
+        }
+        DONE.store(true, Relaxed);
+        let reads: u64 = readers.into_iter().map(|r| r.join().expect("a reader held")).sum();
+        assert!(reads > 0);
+        assert_eq!(read_room(&WORD), (200_000, Some(room_of(200_000))));
+    }
+
+    #[test]
+    fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
+        let gb = |n: u64| n << 30;
+        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
+        assert!(packs_on(true, false, gb(6) + (512 << 20)));
+        assert!(packs_on(true, false, gb(10) - 1));
+        // A larger AMD card, and any other vendor's: as before.
+        assert!(!packs_on(true, false, gb(10)));
+        assert!(!packs_on(true, false, gb(15)));
+        assert!(!packs_on(false, false, gb(6)));
+        assert!(!packs_on(false, false, gb(23)));
+    }
+
+    #[test]
+    fn copies_are_not_packed_by_default_under_wine() {
+        let gb = |n: u64| n << 30;
+        // The same 8 GB AMD card under vkd3d-proton: not measured there, so
+        // as before.
+        assert!(!packs_on(true, true, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, true, gb(10) - 1));
+        assert!(!packs_on(false, true, gb(6)));
+    }
+
+    #[test]
+    fn pack_copies_asked_is_trimmed_one_or_zero_only() {
+        // `1` and `0`, the spaces around them gone (cmd keeps the trailing
+        // one after `set CESIUM_PACK_COPIES=1 && ...`).
+        for (value, asked) in [("1", true), ("1 ", true), (" 1 ", true), ("0", false), ("0 ", false), (" 0", false)] {
+            assert_eq!(pack_copies_asked(Some(value)), Some(asked), "{value:?}");
+        }
+        // Nothing else is taken: the card's rule decides, as before.
+        for value in [None, Some(""), Some("   "), Some("on"), Some("true"), Some("2"), Some("11")] {
+            assert_eq!(pack_copies_asked(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn alias_share_override_accepts_switch_words_and_whitespace() {
+        for on in ["1", "true", "TRUE", "on", " yes ", " 1 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(on))), Some(true), "{on:?}");
+        }
+        for off in ["0", "false", "FALSE", "off", " no ", " 0 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(off))), Some(false), "{off:?}");
+        }
+        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
+            assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
+        }
+    }
+
+    /// What [`share_decision`] answers for a card's budget.
+    fn shares(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: bool) -> Option<bool> {
+        share_decision(asked, uma, budget, wine).map(|d| d.share)
+    }
+
+    #[test]
+    fn alias_pool_shares_below_16_gib_under_wine_and_below_10_gib_natively() {
+        let gib = |n: u64| n << 30;
+        // Wine: a 12 GiB card (a budget near 10.3 GB, then a full 12) shares.
+        assert_eq!(shares(None, false, Some(gib(10) + (300 << 20)), true), Some(true));
+        assert_eq!(shares(None, false, Some(gib(12)), true), Some(true));
+        assert_eq!(shares(None, false, Some(gib(16) - 1), true), Some(true));
+        // Wine: a 16 GB card's budget is under its size (about 15 GiB): shares.
+        assert_eq!(shares(None, false, Some(gib(15) + (512 << 20)), true), Some(true));
+        // Wine: a budget of 16 GiB and larger does not (a 24 GB card).
+        assert_eq!(shares(None, false, Some(gib(16)), true), Some(false));
+        assert_eq!(shares(None, false, Some(gib(24)), true), Some(false));
+        // Native: 12 GiB does not; the 10 GiB line is as it was.
+        assert_eq!(shares(None, false, Some(gib(12)), false), Some(false));
+        assert_eq!(shares(None, false, Some(gib(10)), false), Some(false));
+        assert_eq!(shares(None, false, Some(gib(10) - 1), false), Some(true));
+        assert_eq!(shares(None, false, Some(gib(8)), false), Some(true));
+        // No figures and nothing else to go by: undecided.
+        assert_eq!(shares(None, false, None, true), None);
+        assert_eq!(shares(None, false, None, false), None);
+    }
+
+    #[test]
+    fn alias_pool_override_wins_both_ways_and_uma_always_shares() {
+        let gib = |n: u64| n << 30;
+        for wine in [false, true] {
+            for budget in [None, Some(gib(8)), Some(gib(12)), Some(gib(24))] {
+                // Asked on or off, whatever the card, the host or the figures.
+                assert_eq!(shares(Some(true), false, budget, wine), Some(true), "{wine} {budget:?}");
+                assert_eq!(shares(Some(false), false, budget, wine), Some(false), "{wine} {budget:?}");
+                assert_eq!(shares(Some(false), true, budget, wine), Some(false), "{wine} {budget:?}");
+                // A UMA host shares, with or without figures, however large.
+                assert_eq!(shares(None, true, budget, wine), Some(true), "{wine} {budget:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn alias_pool_decision_names_what_decided_it() {
+        let gib = |n: u64| n << 30;
+        let source = |asked, uma, budget, wine| share_decision(asked, uma, budget, wine).map(|d| d.source);
+        assert_eq!(source(Some(true), true, Some(gib(8)), true), Some(ShareSource::Override));
+        assert_eq!(source(None, true, Some(gib(24)), false), Some(ShareSource::Uma));
+        assert_eq!(
+            source(None, false, Some(gib(12)), true),
+            Some(ShareSource::Budget { budget: gib(12), threshold: gib(16) })
+        );
+        assert_eq!(
+            source(None, false, Some(gib(12)), false),
+            Some(ShareSource::Budget { budget: gib(12), threshold: gib(10) })
+        );
+    }
+
+    #[test]
+    fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
+        let mb = |n: u64| n << 20;
+        // A 12 GB NVIDIA card on Windows: at native 4K and at 1440p as a
+        // Series X, whatever the budget at the first placement, and at
+        // 1080p as a Series S.
+        assert!(shares_by_need(true, mb(11323), mb(5500)).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(3400)).is_some());
+        assert!(shares_by_need(true, mb(12200), mb(3400)).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
+        // One of 24 GB has room for the pool at native 4K, on either side of
+        // the quarter of its budget that pool comes to.
+        assert!(shares_by_need(true, mb(23400), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(23500), mb(5855)).is_none());
+        // A card of 16 GB is under the line the rule stops at; from that
+        // line on, no pool shares by its need.
+        assert!(shares_by_need(true, mb(15200), mb(5855)).is_some());
+        assert!(shares_by_need(true, mb(16383), mb(5855)).is_some());
+        assert!(shares_by_need(true, mb(16384), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(16384), u64::MAX).is_none());
+        // Another vendor's card, or Wine: as before, by the budget alone.
+        assert!(shares_by_need(false, mb(11323), mb(5500)).is_none());
+        assert!(shares_by_need(false, mb(15500), mb(15000)).is_none());
+    }
+
+    #[test]
+    fn a_sharing_decision_gives_its_reason_in_words() {
+        let gib = |n: u64| n << 30;
+        let why = |asked, uma, budget, wine| {
+            share_decision(asked, uma, budget, wine).filter(|d| d.share).map(|d| d.source.why())
+        };
+        assert_eq!(why(Some(true), false, None, false), Some("CESIUM_ALIAS_SHARE"));
+        assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
+        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 10 GB"));
+        assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
+        // No reason where it does not share: the need of a placement may give one.
+        assert_eq!(why(None, false, Some(gib(12)), false), None);
+        assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
+    }
+
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+
+    fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
+        (0..frames).filter_map(|_| p.step(s)).collect()
+    }
+
+    #[test]
+    fn far_bands_are_thinned_first_and_the_nearest_last() {
+        for level in 0..=MOST_PRESSURE {
+            for band in 0..3 {
+                assert!(adaptive_drop(level, band) >= adaptive_drop(level, band + 1), "level {level} band {band}");
+            }
+            if level < MOST_PRESSURE {
+                for band in 0..=3 {
+                    assert!(adaptive_drop(level, band) <= adaptive_drop(level + 1, band));
+                }
+            }
+        }
+        assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn a_card_with_room_is_never_thinned() {
+        let mut p = Pressure::default();
+        assert!(run(&mut p, CALM, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
+        assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn refusals_raise_fast_and_calm_lowers_slowly() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        // Held at the most.
+        assert!(run(&mut p, PRESSED, 1000).is_empty());
+        // A full pool that takes what it asks for holds the level.
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
+        assert_eq!(run(&mut p, CALM, 1), [3]);
+        // The card past its target presses as refusals do.
+        let mut q = Pressure::default();
+        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn a_small_cards_target_leaves_a_thirty_second_of_its_budget() {
+        let f = |budget: u64| Figures { budget, system: budget, used: 0 };
+        // A 6 GB laptop's budget: 5226 MB, the target 163 MB under it.
+        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 32 - 1);
+        // A small budget keeps the least margin.
+        assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
+        // A large one a thirty-second.
+        assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
+    }
+
+    #[test]
+    fn the_card_past_its_target_thins_far_bands_only_and_holds() {
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        let mut p = Pressure::default();
+        // Raised to the card's most and held there, however long.
+        assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
+        // Refusals raise past it; the card past its target alone then
+        // lowers back to its most, not below.
+        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
+        let levels = run(&mut p, OVER, 1_000_000);
+        assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
+        assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn a_lowering_undone_soon_after_asks_for_a_longer_calm() {
+        let mut p = Pressure::default();
+        run(&mut p, PRESSED, RAISE_FRAMES * 2);
+        assert_eq!(p.level, 2);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
+        // Pressed again at once: a bounce.
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
+        assert_eq!(p.bounces, 1);
+        assert!(run(&mut p, CALM, LOWER_FRAMES * 2 - 1).is_empty());
+        assert_eq!(run(&mut p, CALM, 1), [1]);
+        // Bounces are bounded.
+        for _ in 0..10 {
+            run(&mut p, PRESSED, RAISE_FRAMES);
+            run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
+        }
+        assert!(p.bounces <= MOST_BOUNCES);
+    }
+}

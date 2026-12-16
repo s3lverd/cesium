@@ -1,0 +1,47 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - duplicate
+      - invalid
+      - wontfix
+      - spam
+    authors:
+      - dependabot
+  categories:
+    - title: Breaking Changes
+      labels:
+        - breaking-change
+    - title: Performance & GPU
+      labels:
+        - performance
+        - gpu
+    - title: Shader Compiler & Runtime Lifting
+      labels:
+        - shader
+    - title: Launcher & Installer
+      labels:
+        - launcher
+    - title: Linux / Proton
+      labels:
+        - linux-proton
+    - title: AMD
+      labels:
+        - amd
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: New Features & Improvements
+      labels:
+        - enhancement
+    - title: Security & Compliance
+      labels:
+        - security
+    - title: Documentation & Maintenance
+      labels:
+        - documentation
+        - ci
+        - dependencies
+    - title: Other Changes
+      labels:
+        - "*"

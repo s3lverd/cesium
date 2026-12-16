@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cesium</title>
+    <link rel="stylesheet" href="base.css" />
+    <link rel="stylesheet" href="launcher.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar" aria-label="Navigation">
+        <nav class="nav" role="tablist" aria-orientation="vertical" aria-label="Main sections">
+          <button class="nav__item" role="tab" data-view="play" aria-selected="true"></button>
+          <button class="nav__item" role="tab" data-view="mods" aria-selected="false"></button>
+          <button class="nav__item" role="tab" data-view="settings" aria-selected="false"></button>
+          <button class="nav__item" role="tab" data-view="tools" aria-selected="false"></button>
+        </nav>
+        <div class="sidebar__footer">
+          <button class="sidebar__status" type="button" hidden></button>
+          <div class="sidebar__build"></div>
+        </div>
+      </aside>
+      <main class="main" id="main-content" tabindex="-1"></main>
+    </div>
+    <script type="module" src="launcher.js"></script>
+  </body>
+</html>

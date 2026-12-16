@@ -1,0 +1,25 @@
+[package]
+name = "cesium-core"
+description = "Shared plumbing: paths, the guard that keeps game data out of the source tree, logging."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The ntdll lookup that tells Wine (`wine::on_wine`).
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+
+[features]
+# Lets `CESIUM_LOG` enable debug and trace output.
+diagnostics = []
+
+[lints]
+workspace = true

@@ -1,0 +1,209 @@
+//! Xbox Series shaders to host shaders.
+//!
+//! An Xbox Series shader is a standard DXBC container ([`dxbc`]). Its `DXIL`
+//! part ([`dxil`]) may carry Xbox additions around the LLVM bitcode: an
+//! `XDAT` table before it indexing blobs after it, among them `xbop`
+//! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
+//! console-only intrinsics, so the GFX10 code is translated in general.
+
+/// `eprintln!` for this crate without the standard one's panic when the
+/// write fails (a closed pipe, a full disk): this crate runs in the
+/// title's process, where that panic ends the game. As `cesium_core::out`,
+/// which this crate does not depend on. Defined before the modules.
+/// (Tests keep the standard one, whose lines the test harness captures.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($line)*);
+    }};
+}
+
+pub mod bvh;
+pub mod dxbc;
+pub mod dxil;
+pub mod emit;
+pub mod gfx10;
+pub mod io;
+pub mod ir;
+pub mod native;
+pub mod resource;
+pub(crate) mod scope;
+pub mod spill;
+pub mod structure;
+
+pub use dxbc::{Container, FourCC, Part};
+pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
+pub use emit::sites::{LIFTER_VERSION, LiftOutcome, LiftReport};
+pub use native::{
+    HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
+};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ShaderError {
+    #[error("not a DXBC container")]
+    NotDxbc,
+    #[error("malformed shader: {0}")]
+    Malformed(&'static str),
+    #[error("GFX10 code at {offset:#x}: {reason}")]
+    Isa { offset: usize, reason: &'static str },
+    /// Valid code the translator cannot handle yet: an opcode name or a construct.
+    #[error("GFX10 code at {offset:#x}: {what} is not supported")]
+    Unsupported { offset: usize, what: &'static str },
+}
+
+/// Subsystem sources included per-program via [`emit::rules_for`] rather than
+/// hashing them into every shader's global key (`emit/rayquery.rs` and
+/// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
+/// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
+/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs` and for a one-wave
+/// wave64 CS with a loop on wave32 hosts, `emit/intersect.rs`
+/// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
+/// `v_movrel*`, and `emit/counted.rs` for shaders with backward branches).
+pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
+pub(crate) const SCOPED_OWN_BITS: &str = include_str!("emit/own_bits.rs");
+pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
+pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
+pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
+pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
+pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
+pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
+const RECT_SOURCE: &str = include_str!("emit/rect.rs");
+
+/// The translator's core sources, by which translations kept on disk tell
+/// whether this translator made them (`cesium-gpu` `shader_cache`): a
+/// rebuild that changed no file here keeps them (the fork cesium-amd,
+/// 4436f8f1).
+///
+/// Excluded here (all verified in `tests/sources.rs`):
+/// - Data files of rules by hash (`emit/by_hash/*.rs`, `emit/sites/table.rs`):
+///   keyed per program via [`emit::rules_for`].
+/// - Scoped subsystem implementations ([`scoped_sources`]): keyed per matching
+///   program inside [`emit::rules_for`].
+/// - Auxiliary/test/non-translator sources ([`aux_sources`]): never executed
+///   by [`emit::translate`] or [`emit::translate_quad_masked`].
+pub fn sources() -> &'static [&'static str] {
+    &[
+        include_str!("bvh.rs"),
+        include_str!("dxbc.rs"),
+        include_str!("dxil.rs"),
+        include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/d2.rs"),
+        include_str!("emit/bitcode/int_range.rs"),
+        include_str!("emit/bitcode/load_vec.rs"),
+        include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/guarded_facts.rs"),
+        include_str!("emit/bitcode/pressure.rs"),
+        include_str!("emit/bitcode/uniformity.rs"),
+        include_str!("emit/by_hash.rs"),
+        include_str!("emit/container.rs"),
+        include_str!("emit/halves.rs"),
+        include_str!("emit/lower.rs"),
+        include_str!("emit/lower/dot.rs"),
+        include_str!("emit/made.rs"),
+        include_str!("emit/mod.rs"),
+        include_str!("emit/sampler.rs"),
+        include_str!("emit/shader.rs"),
+        include_str!("emit/sites.rs"),
+        include_str!("emit/threading.rs"),
+        include_str!("emit/wave.rs"),
+        include_str!("gfx10/fields.rs"),
+        include_str!("gfx10/mod.rs"),
+        include_str!("gfx10/opcodes.rs"),
+        include_str!("gfx10/sp3.rs"),
+        include_str!("io.rs"),
+        include_str!("ir.rs"),
+        include_str!("lib.rs"),
+        include_str!("native.rs"),
+        include_str!("resource.rs"),
+        include_str!("scope.rs"),
+        include_str!("spill.rs"),
+        include_str!("structure.rs"),
+    ]
+}
+
+/// Optional translation subsystems hashed per-program in [`emit::rules_for`]
+/// rather than globally in [`sources`].
+pub fn scoped_sources() -> &'static [&'static str] {
+    &[
+        SCOPED_ALIKE,
+        SCOPED_OWN_BITS,
+        SCOPED_RAYQUERY,
+        SCOPED_SITES_PLAN,
+        SCOPED_PAIRS,
+        SCOPED_INTERSECT,
+        SCOPED_PERM,
+        SCOPED_COUNTED,
+    ]
+}
+
+/// Crate source files outside shader translation (`emit::translate` /
+/// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
+/// DXIL validator wrapper, the synthetic geometry shader `rect_list_gs`, the
+/// translations of `emit/partial_wave_tests.rs`, and
+/// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
+pub fn aux_sources() -> &'static [&'static str] {
+    &[
+        include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/host.rs"),
+        include_str!("emit/partial_wave_tests.rs"),
+        RECT_SOURCE,
+        include_str!("emit/tail_tests.rs"),
+        include_str!("emit/validator.rs"),
+        include_str!("ir/tests.rs"),
+    ]
+}
+
+/// Sources that can alter a warm pipeline: all translator sources and rule
+/// data, plus the synthetic geometry shader used by pipeline creation.
+pub fn manifest_sources() -> &'static [&'static str] {
+    static SOURCES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+        let data = [
+            include_str!("emit/by_hash/alike.rs"),
+            include_str!("emit/by_hash/batched_lane_reads.rs"),
+            include_str!("emit/by_hash/bounded_scalar_reads.rs"),
+            include_str!("emit/by_hash/chosen_samplers.rs"),
+            include_str!("emit/by_hash/code.rs"),
+            include_str!("emit/by_hash/counted_views.rs"),
+            include_str!("emit/by_hash/defrag_scan.rs"),
+            include_str!("emit/by_hash/exchanged_adds.rs"),
+            include_str!("emit/by_hash/fog_tile_bounds.rs"),
+            include_str!("emit/by_hash/half_wave_lds.rs"),
+            include_str!("emit/by_hash/idle_lds_reads.rs"),
+            include_str!("emit/by_hash/ordered_views.rs"),
+            include_str!("emit/by_hash/own_barriers.rs"),
+            include_str!("emit/by_hash/rounded_point_samples.rs"),
+            include_str!("emit/by_hash/rules.rs"),
+            include_str!("emit/by_hash/stripped_gone.rs"),
+            include_str!("emit/by_hash/whole.rs"),
+            include_str!("emit/sites/table.rs"),
+        ];
+        sources()
+            .iter()
+            .chain(scoped_sources())
+            .copied()
+            .chain([RECT_SOURCE])
+            .chain(data)
+            .collect()
+    });
+    &SOURCES
+}
+
+/// The switches the translation of a shader reads (`CESIUM_...`): part of
+/// what a kept translation was made with.
+pub const SWITCHES: &[&str] = &[
+    "CESIUM_BVH_FENCES",
+    "CESIUM_COHERENT_VIEWS",
+    "CESIUM_DEFER_DISCARDS",
+    "CESIUM_HEAP_FIRST_LANE",
+    "CESIUM_HOST_WAVE",
+    "CESIUM_JOIN_EDGES",
+    "CESIUM_LOOP_EXIT",
+    "CESIUM_LOOP_REPORT",
+    "CESIUM_MESH_EDGE_FLAGS",
+    "CESIUM_NATIVE_F16",
+    "CESIUM_PS_KEEP_WATERFALL",
+    "CESIUM_SHADER_LOOP_LIMIT",
+    "CESIUM_SHADER_OPT",
+];
