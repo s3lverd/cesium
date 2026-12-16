@@ -28,7 +28,7 @@ jobs:
        (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: tools/pr-groups
           persist-credentials: false

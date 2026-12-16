@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -278,7 +278,7 @@ jobs:
       SHELLCHECK_VERSION: v0.11.0
       SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -328,7 +328,7 @@ jobs:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -379,7 +379,7 @@ jobs:
 
       - name: Upload PR test binary (7-day artifact, trusted authors only)
         if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cesium-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
           path: target/release/cesium.exe
@@ -395,7 +395,7 @@ jobs:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -472,7 +472,7 @@ jobs:
       WINE_DEB_SHA256: 96b0d8eee0d3028bbf919d6a6495b8596af3c67ba68a56f2a35e06ad203d8784
       VKD3D_PROTON_SHA256: 48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -497,7 +497,7 @@ jobs:
       - name: Restore the Wine package
         id: wine-cache
         if: steps.filter.outputs.code_changed == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/wine-deb
           key: ${{ env.WINE_DEB }}
@@ -565,7 +565,7 @@ jobs:
       - name: Restore Microsoft CRT and SDK
         id: xwin-cache
         if: steps.filter.outputs.code_changed == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.xwin-cache
           key: xwin-${{ env.CARGO_XWIN_VERSION }}-${{ env.XWIN_ARCH }}
@@ -576,7 +576,7 @@ jobs:
 
       - name: Save Microsoft CRT and SDK
         if: steps.filter.outputs.code_changed == 'true' && steps.xwin-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/.xwin-cache
           key: xwin-${{ env.CARGO_XWIN_VERSION }}-${{ env.XWIN_ARCH }}

@@ -13,7 +13,7 @@ jobs:
     name: Gently remind & close inactive needs-logs issues
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/stale@v9
+      - uses: actions/stale@v11
         with:
           only-labels: 'needs-logs'
           days-before-issue-stale: 5

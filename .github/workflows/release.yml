@@ -66,7 +66,7 @@ jobs:
       is_dry_run: ${{ steps.meta.outputs.is_dry_run }}
       include_agility_sdk: ${{ steps.meta.outputs.include_agility_sdk }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -195,7 +195,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -411,7 +411,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: ${{ runner.temp }}/release-windows/*
@@ -419,7 +419,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload engine binary for Linux/Proton packaging
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: engine-handoff
           path: ${{ runner.temp }}/engine-handoff/*
@@ -432,12 +432,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Download engine binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: engine-handoff
           path: ${{ runner.temp }}/engine-handoff
@@ -471,7 +471,7 @@ jobs:
           python3 tools/release/fix_linux_zip_permissions.py "$archive" --check
 
       - name: Upload Linux/Proton release asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: ${{ runner.temp }}/release-linux/*
@@ -488,7 +488,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: |
             tools/markdown-xml
@@ -496,13 +496,13 @@ jobs:
           persist-credentials: false
 
       - name: Download Windows assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-windows
           path: dist
 
       - name: Download Linux/Proton asset
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-linux
           path: dist
@@ -518,7 +518,7 @@ jobs:
       - name: Generate build provenance attestations
         if: needs.preflight.outputs.is_dry_run != 'true'
         continue-on-error: true
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: "dist/*"
 
@@ -636,7 +636,7 @@ jobs:
 
       - name: Upload dry-run bundle artifact
         if: needs.preflight.outputs.is_dry_run == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-dry-run-${{ needs.preflight.outputs.tag }}
           path: |
