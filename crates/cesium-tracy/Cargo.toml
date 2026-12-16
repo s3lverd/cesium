@@ -18,7 +18,7 @@ publish.workspace = true
 # no crash handler (the loader keeps its own exception handling), nothing
 # sent of the program's code. On demand: nothing is gathered until a
 # profiler connects. Listening on 127.0.0.1 only.
-tracy-client = { version = "=0.19.0", default-features = false, optional = true, features = [
+tracy-client = { version = "=0.19.1", default-features = false, optional = true, features = [
     "enable",
     "ondemand",
     "only-localhost",
