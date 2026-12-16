@@ -1,0 +1,725 @@
+name: CI
+
+on:
+  push:
+    branches: [main, amd-test, linux-test, release/**, arc/**]
+  pull_request:
+    branches: [main, amd-test, linux-test, release/**, arc/**]
+  merge_group:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Hygiene, LF Scripts & Binary Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Every tracked file under linux/ (tests included) and docs/linux.md.
+      - name: Check Linux files (pure LF) and shell scripts (bash -n)
+        run: |
+          status=0
+          while IFS= read -r f; do
+            if LC_ALL=C grep -q $'\r' "$f"; then
+              echo "::error file=$f::CRLF line endings found; linux/ files and docs/linux.md must be pure LF."
+              status=1
+            fi
+            case "$f" in
+              *.sh) bash -n "$f" || status=1 ;;
+            esac
+          done < <(git ls-files -- linux docs/linux.md)
+          if [ "$status" -eq 0 ]; then
+            echo "All linux/ files and docs/linux.md passed LF and bash -n checks."
+          fi
+          exit "$status"
+
+      - name: Validate locales JSON files
+        run: |
+          if [ -d locales ]; then
+            python3 -c "
+          import glob, json, sys
+          ok = True
+          for p in sorted(glob.glob('locales/*.json')):
+              try:
+                  with open(p, 'r', encoding='utf-8') as f:
+                      json.load(f)
+              except Exception as e:
+                  print(f'::error file={p}::Invalid JSON: {e}')
+                  ok = False
+          if not ok:
+              sys.exit(1)
+          print('All locales/*.json files are valid JSON.')
+          "
+          fi
+
+      - name: Test Linux release ZIP permission helper
+        run: python3 tools/release/test_fix_linux_zip_permissions.py
+
+      - name: Check Markdown for XML-forbidden characters
+        run: |
+          (cd tools/markdown-xml && python3 -m unittest)
+          python3 tools/markdown-xml/check_markdown_xml.py
+
+      - name: Clean-room and license compliance guard
+        run: |
+          python3 -m unittest discover -s tools/compliance -v
+          python3 tools/compliance/check_cleanroom.py
+
+      - name: Block committed binaries and archives in PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|sys|scr|msi|cab|hta|vbs|com|pif|lnk|jar|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Binary, installer, or archive files must not be committed to the repository:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "No forbidden binaries found in PR diff."
+
+      - name: Supply-chain and Trojan-Source security guard
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          BIDI = re.compile(r'[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]')
+          DROPPER = re.compile(
+              r'(?i)(-EncodedCommand|\bDownloadString\b|\bDownloadFile\b|\bInvoke-WebRequest\b|\bInvoke-RestMethod\b|\bURLDownloadToFile\b|\bcertutil\b|\bbitsadmin\b)'
+          )
+
+          errors = []
+          scan_roots = ('crates', 'apps', 'launcher', 'linux', '.github')
+          for root in scan_roots:
+              if not os.path.exists(root):
+                  continue
+              for dirpath, _, filenames in os.walk(root):
+                  for fn in filenames:
+                      p = os.path.join(dirpath, fn).replace('\\', '/')
+                      try:
+                          with open(p, 'r', encoding='utf-8') as f:
+                              text = f.read()
+                      except (UnicodeDecodeError, OSError):
+                          continue
+                      if BIDI.search(text):
+                          errors.append(f'::error file={p}::Hidden bidirectional Unicode character (Trojan-Source) detected.')
+                      if p.startswith(('launcher/', 'linux/')) or p.endswith('/build.rs') or p == 'build.rs':
+                          m = DROPPER.search(text)
+                          if m:
+                              errors.append(f'::error file={p}::Suspicious download/encoded-exec pattern detected: {m.group(0)}')
+
+          if errors:
+              for e in errors:
+                  print(e)
+              sys.exit(1)
+          print('Supply-chain and Trojan-Source security guard passed.')
+          PY
+      - name: Test anti-malware comment guard
+        run: |
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+
+          // Test the production script, not a separate copy of its patterns.
+          const lines = fs.readFileSync('.github/workflows/anti-malware-comments.yml', 'utf8').split(/\r?\n/);
+          const headers = lines.map((line, i) => /^ {10}script: \|[ \t]*$/.test(line) ? i : -1).filter(i => i !== -1);
+          assert.equal(headers.length, 1, 'Expected exactly one github-script block');
+
+          const source = [];
+          for (const line of lines.slice(headers[0] + 1)) {
+            if (line.trim() && !line.startsWith(' '.repeat(12))) break;
+            source.push(line.slice(12));
+          }
+
+          assert.ok(source.join('\n').trim(), 'Empty guard script');
+          const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+          const guard = new AsyncFunction('context', 'github', 'core', source.join('\n'));
+
+          const sample = "iex (irm 'https://example.invalid/test')";
+          const obfuscated = 'irm ("{0}.{1}" -f "example", "invalid")';
+          const base64 = '[scriptblock]::Create([Convert]::FromBase64String("dGVzdA=="))';
+
+          async function check(name, body, association, expected, eventName = 'issue_comment', author = 'test-user') {
+            const calls = [];
+            const warnings = [];
+            const createdBodies = [];
+            const record = name => async () => { calls.push(name); };
+
+            const github = { rest: {
+              issues: {
+                deleteComment: record('deleteComment'),
+                createComment: async ({ body }) => { calls.push('createComment'); createdBodies.push(body); },
+                addLabels: record('addLabels'),
+                update: record('update'),
+                lock: record('lock')
+              },
+              pulls: {
+                deleteReviewComment: record('deleteReviewComment')
+              }
+            } };
+
+            const item = {
+              id: 1,
+              number: 2,
+              body,
+              author_association: association,
+              user: { login: author }
+            };
+
+            const context = {
+              eventName,
+              repo: { owner: 'test', repo: 'test' },
+              payload: {
+                comment: item,
+                issue: item,
+                pull_request: { number: 2 }
+              }
+            };
+
+            await guard(context, github, {
+              info() {},
+              warning(message) { warnings.push(message); }
+            });
+
+            assert.deepEqual(calls, expected, name);
+            if (name.startsWith('Defensive')) {
+              assert.ok(warnings.length, name + ': missing warning');
+            }
+            console.log('PASS: ' + name);
+            return { createdBodies };
+          }
+
+          (async () => {
+            const removed = ['deleteComment', 'createComment'];
+
+            await check('Normal comment', 'The shader cache is rebuilding.', 'NONE', []);
+            await check('ClickFix', 'Run this: ' + sample, 'NONE', removed);
+            await check('Unicode normalization', sample.replace('iex', '\uFF49\uFF45\uFF58'), 'NONE', removed);
+            await check('Zero-width stripping', sample.replace('iex', 'i\u200Bex'), 'NONE', removed);
+            // Use numeric code points to avoid literal bidi characters in source.
+            for (const cp of [0x061C, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]) {
+              const bidi = String.fromCharCode(cp);
+              const disguised = sample.replace('iex', 'i' + bidi + 'ex').replace('irm', 'i' + bidi + 'rm');
+              await check('Bidi stripping U+' + cp.toString(16).toUpperCase().padStart(4, '0'), disguised, 'NONE', removed);
+            }
+            await check('Format obfuscation', obfuscated, 'NONE', removed);
+            await check('Base64 execution context', base64, 'NONE', removed);
+            await check('Benign Base64 discussion', 'FromBase64String("dGVzdA==") decodes text.', 'NONE', []);
+
+            // Warning text and quotes must not exempt untrusted authors.
+            for (const association of ['NONE', 'CONTRIBUTOR']) {
+              await check('Defensive inline warning / ' + association, 'Do not run this: ' + sample, association, removed);
+              await check('Defensive fenced quote / ' + association, 'Do not run this command:\n```powershell\n' + sample + '\n```', association, removed);
+              await check('Defensive report / ' + association, 'They have all said to run this:\n' + sample, association, removed);
+              await check('Defensive hidden preamble / ' + association, '<!-- do not run this -->\n' + sample, association, removed);
+              await check('Separate suspicious instruction / ' + association, 'Do not run this: ' + sample + '\n\nUnrelated text.\nRun this: ' + sample, association, removed);
+            }
+
+            await check('Review comment removal', sample, 'NONE', ['deleteReviewComment', 'createComment'], 'pull_request_review_comment');
+            await check('Issue moderation', sample, 'NONE', ['addLabels', 'update', 'lock'], 'issues');
+
+            for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
+              await check('Trusted defensive quote / ' + association, 'Do not run this: ' + sample, association, []);
+              for (const eventName of ['issue_comment', 'pull_request_review_comment', 'issues']) {
+                await check('Trusted ' + association + ' / ' + eventName, sample, association, [], eventName);
+              }
+            }
+            const issueNotice = await check('Generate issue security notice', sample, 'NONE', removed, 'issue_comment', 'untrusted-user');
+            assert.equal(issueNotice.createdBodies.length, 1, 'Expected one generated issue notice');
+            assert.ok(issueNotice.createdBodies[0].startsWith('<!-- cesium-anti-malware-notice -->'), 'Issue notice marker missing');
+            await check('Marked bot notice is exempt even if it matches', '<!-- cesium-anti-malware-notice -->\n' + sample,
+              'NONE', [], 'issue_comment', 'github-actions[bot]');
+            await check('Generated issue notice text is safe without exemption', issueNotice.createdBodies[0], 'NONE', [], 'issue_comment', 'ordinary-user');
+            await check('Generated issue notice does not recurse', issueNotice.createdBodies[0], 'NONE', [], 'issue_comment', 'github-actions[bot]');
+
+            const reviewNotice = await check('Generate review security notice', sample, 'NONE', ['deleteReviewComment', 'createComment'], 'pull_request_review_comment', 'untrusted-user');
+            assert.equal(reviewNotice.createdBodies.length, 1, 'Expected one generated review notice');
+            assert.ok(reviewNotice.createdBodies[0].startsWith('<!-- cesium-anti-malware-notice -->'), 'Review notice marker missing');
+            await check('Generated review notice does not recurse', reviewNotice.createdBodies[0], 'NONE', [], 'issue_comment', 'github-actions[bot]');
+
+            await check('Unmarked bot payload is still moderated', sample, 'NONE', removed, 'issue_comment', 'github-actions[bot]');
+            await check('Untrusted author cannot forge notice marker', '<!-- cesium-anti-malware-notice -->\n' + sample, 'NONE', removed, 'issue_comment', 'attacker');
+          })().catch(error => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          JS
+      - name: Test PR guardrail cache classification
+        run: node --test .github/tests/pr-guardrails-cache.test.cjs
+
+      - name: Check release helper script syntax
+        run: |
+          if [ -f tools/release/cut_release.sh ]; then
+            if LC_ALL=C grep -q $'\r' tools/release/cut_release.sh; then
+              echo "::error file=tools/release/cut_release.sh::CRLF line endings found; must be pure LF."
+              exit 1
+            fi
+            bash -n tools/release/cut_release.sh
+          fi
+
+  # Shellcheck and the test suites of the Linux scripts. The tests run the
+  # scripts against stand-ins (Steam, Proton, Nix, xset, D-Bus): no GPU, game
+  # or network needed. Skipped when the branch has no linux/ folder.
+  linux-scripts:
+    name: Linux Scripts (shellcheck & tests)
+    runs-on: ubuntu-latest
+    env:
+      SHELLCHECK_VERSION: v0.11.0
+      SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        if: hashFiles('linux/**') != ''
+        run: |
+          curl -fsSL -o shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
+          echo "$SHELLCHECK_SHA256  shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf shellcheck.tar.xz -C "$RUNNER_TEMP"
+          rm shellcheck.tar.xz
+          echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
+
+      - name: Shellcheck the Linux scripts
+        if: hashFiles('linux/**') != ''
+        run: |
+          shellcheck --version
+          shellcheck -s bash linux/*.sh linux/tests/*.sh
+
+      - name: Run linux/tests
+        if: hashFiles('linux/**') != ''
+        run: |
+          status=0
+          for t in linux/tests/*.sh; do
+            echo "::group::$t"
+            code=0
+            bash "$t" || code=$?
+            echo "::endgroup::"
+            if [ "$code" -ne 0 ]; then
+              echo "::error file=$t::$t failed (exit $code)"
+              status=1
+            fi
+          done
+          exit "$status"
+
+      # - name: Test the Python tools
+      #   run: |
+      #     git ls-files -z 'tools/**/test_*.py' | xargs -0 -r dirname -z | sort -zu |
+      #       xargs -0 -r -n1 -t python3 -m unittest discover -s
+
+  windows-build-test:
+    name: Windows Build & Tests
+    needs: hygiene
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect docs/locales-only PR (fast path)
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+          if [ -z "$NON_DOCS" ]; then
+            echo "Docs/locales-only PR detected — skipping full Rust release build."
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        if: steps.filter.outputs.code_changed == 'true'
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Run workspace unit tests (includes PSO blob scoping regression)
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo test --locked --workspace
+
+      - name: Check diagnostics feature build
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo check --locked --workspace --features diagnostics
+
+      - name: Run shader tests with diagnostics
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo test --locked -p cesium-shader --features diagnostics
+
+      - name: Build release binary
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo build --locked --release -p cesium
+
+      - name: Upload PR test binary (7-day artifact, trusted authors only)
+        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+        uses: actions/upload-artifact@v4
+        with:
+          name: cesium-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/cesium.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  launcher-windows:
+    name: Launcher Build & Tests (Windows)
+    needs: hygiene
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect launcher changes (fast path)
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "launcher_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          CHANGED=$(git diff --name-only "$BASE" "$HEAD" | grep -E '^(launcher/|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)' || true)
+          if [ -z "$CHANGED" ]; then
+            echo "No launcher changes in PR — skipping launcher build."
+            echo "launcher_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "launcher_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        if: steps.filter.outputs.launcher_changed == 'true'
+        run: rustup toolchain install
+
+      - name: Cache launcher Cargo dependencies
+        if: steps.filter.outputs.launcher_changed == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher -> target
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Run launcher workspace tests
+        if: steps.filter.outputs.launcher_changed == 'true'
+        working-directory: launcher
+        run: cargo test --locked --workspace
+
+      - name: Check launcher release binaries
+        if: steps.filter.outputs.launcher_changed == 'true'
+        working-directory: launcher
+        run: cargo check --locked --release --workspace
+
+  # Builds the workspace's Windows test binaries on Linux (cargo-xwin) and runs
+  # them under Wine. Runs beside the Windows job, not after it (no `needs:`).
+  # Default tests only, as the Windows job runs: those needing a D3D12 device
+  # get one in software (lavapipe). Doc tests are not run (the Windows job
+  # runs them).
+  wine-tests:
+    name: Wine Tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      # cargo-xwin downloads Microsoft's CRT and Windows SDK, and using it
+      # accepts Microsoft's license: https://go.microsoft.com/fwlink/?LinkId=2086102
+      # The project accepts it here, on purpose; the build refuses to start
+      # without this line.
+      MSVC_LICENSE_ACCEPTED: "true"
+      CARGO_XWIN_VERSION: v0.24.2
+      CARGO_XWIN_SHA256: b17075336a26dbbb11e6ad02c91b198da175f2fab7e252ca60cce532ab61337d
+      XWIN_ARCH: x86_64
+      DXC_RELEASE: v1.10.2611
+      DXC_ASSET: linux_dxc_2026_11_25.x86_x64.tar.gz
+      DXC_SHA256: 71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005
+      VKD3D_PROTON_VERSION: "3.2"
+      # WineHQ's development build for the runner's Ubuntu (26.04, resolute):
+      # its d3dcompiler uses vkd3d 2.2, as players' GE-Proton 11 does. Ubuntu's
+      # wine 10.0 (vkd3d 1.14) and WineHQ stable 11.0 (vkd3d 1.18) cannot
+      # compile some of cesium-gpu's HLSL. A new runner image needs the matching
+      # build: https://dl.winehq.org/wine-builds/ubuntu/pool/main/w/wine/
+      WINE_DEB: wine-devel_11.23~resolute-1_amd64.deb
+      WINE_DEB_SHA256: 96b0d8eee0d3028bbf919d6a6495b8596af3c67ba68a56f2a35e06ad203d8784
+      VKD3D_PROTON_SHA256: 48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect docs/locales-only PR (fast path)
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+          if [ -z "$NON_DOCS" ]; then
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore the Wine package
+        id: wine-cache
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/wine-deb
+          key: ${{ env.WINE_DEB }}
+
+      - name: Install Linux test dependencies (LLVM, Mesa and Xvfb)
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang lld llvm libvulkan1 mesa-vulkan-drivers xvfb xauth
+
+      - name: Install Wine (WineHQ)
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          deb="$HOME/wine-deb/$WINE_DEB"
+          if [ ! -f "$deb" ]; then
+            mkdir -p "$HOME/wine-deb"
+            curl -fsSL -o "$deb" \
+              "https://dl.winehq.org/wine-builds/ubuntu/pool/main/w/wine/$WINE_DEB"
+          fi
+          echo "$WINE_DEB_SHA256  $deb" | sha256sum -c -
+          sudo apt-get install -y -q "$deb"
+          echo /opt/wine-devel/bin >> "$GITHUB_PATH"
+          /opt/wine-devel/bin/wine --version
+          grep -a -o -m 1 'vkd3d-shader [0-9.]* (Wine bundled)' \
+            /opt/wine-devel/lib/wine/x86_64-windows/wined3d.dll
+          clang --version | head -n 1
+          dpkg-query -W mesa-vulkan-drivers
+          dpkg -L mesa-vulkan-drivers | grep 'icd\.d/lvp_icd.*\.json$' > lvp-icd
+          echo "VK_DRIVER_FILES=$(cat lvp-icd)" >> "$GITHUB_ENV"
+          cat lvp-icd && rm lvp-icd
+
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          test "$MSVC_LICENSE_ACCEPTED" = true
+          echo "XWIN_CACHE_DIR=$HOME/.xwin-cache" >> "$GITHUB_ENV"
+          rustup toolchain install
+
+      - name: Install cargo-xwin
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          curl -fsSL -o cargo-xwin.tar.gz \
+            "https://github.com/rust-cross/cargo-xwin/releases/download/$CARGO_XWIN_VERSION/cargo-xwin-$CARGO_XWIN_VERSION.x86_64-unknown-linux-musl.tar.gz"
+          echo "$CARGO_XWIN_SHA256  cargo-xwin.tar.gz" | sha256sum -c -
+          tar -xzf cargo-xwin.tar.gz -C "$HOME/.cargo/bin" cargo-xwin
+          rm cargo-xwin.tar.gz
+          cargo xwin --version
+
+      # apps/cesium's build script compiles the replacement shaders with dxc.
+      - name: Install dxc
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          curl -fsSL -o dxc.tar.gz \
+            "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DXC_RELEASE/$DXC_ASSET"
+          echo "$DXC_SHA256  dxc.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/dxc"
+          tar -xzf dxc.tar.gz -C "$RUNNER_TEMP/dxc"
+          rm dxc.tar.gz
+          echo "DXC=$RUNNER_TEMP/dxc/bin/dxc" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/dxc/bin/dxc" --version
+
+      # Saved as soon as it is downloaded (a cold download took 8.5 min), so a
+      # later failing step does not throw it away.
+      - name: Restore Microsoft CRT and SDK
+        id: xwin-cache
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.xwin-cache
+          key: xwin-${{ env.CARGO_XWIN_VERSION }}-${{ env.XWIN_ARCH }}
+
+      - name: Download Microsoft CRT and SDK
+        if: steps.filter.outputs.code_changed == 'true' && steps.xwin-cache.outputs.cache-hit != 'true'
+        run: cargo xwin cache xwin
+
+      - name: Save Microsoft CRT and SDK
+        if: steps.filter.outputs.code_changed == 'true' && steps.xwin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.xwin-cache
+          key: xwin-${{ env.CARGO_XWIN_VERSION }}-${{ env.XWIN_ARCH }}
+
+      - name: Cache Cargo dependencies
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build Windows test binaries
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          cargo xwin test --workspace --locked --no-run \
+            --target x86_64-pc-windows-msvc --message-format=json > "$RUNNER_TEMP/build.json"
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable)
+            | "\(.manifest_path)\t\(.executable)"' "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/tests.tsv"
+          cat "$RUNNER_TEMP/tests.tsv"
+          if [ ! -s "$RUNNER_TEMP/tests.tsv" ]; then
+            echo "::error::no test binaries found in the cargo build output"
+            exit 1
+          fi
+
+      - name: Create a Wine prefix for this job
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          {
+            echo "WINEPREFIX=$RUNNER_TEMP/wineprefix"
+            echo "WINEDEBUG=-all"
+            echo "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d"
+          } >> "$GITHUB_ENV"
+          WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
+
+      # D3D12 for the tests that need a device: vkd3d-proton's d3d12 and
+      # d3d12core in the prefix (chosen over Wine's own in the test step), on
+      # Mesa's software Vulkan driver, lavapipe: no GPU needed.
+      - name: Install vkd3d-proton into the Wine prefix
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          v="$VKD3D_PROTON_VERSION"
+          curl -fsSL -o vkd3d-proton.tar.zst \
+            "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v$v/vkd3d-proton-$v.tar.zst"
+          echo "$VKD3D_PROTON_SHA256  vkd3d-proton.tar.zst" | sha256sum -c -
+          tar --zstd -xf vkd3d-proton.tar.zst
+          cp "vkd3d-proton-$v/x64/d3d12.dll" "vkd3d-proton-$v/x64/d3d12core.dll" \
+            "$WINEPREFIX/drive_c/windows/system32/"
+          rm -r vkd3d-proton.tar.zst "vkd3d-proton-$v"
+
+      # Runs every binary, then fails if any failed. Wine can report exit 0
+      # for a binary that stopped partway, so a binary passes only with exit
+      # 0 and libtest's `test result: ok.` line.
+      # Under Xvfb: vkd3d-proton needs VK_KHR_win32_surface, which this Wine
+      # offers only with a display (without one, creating the Vulkan instance
+      # fails with VK_ERROR_EXTENSION_NOT_PRESENT).
+      - name: Run test binaries under Wine
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: xvfb-run --auto-servernum bash --noprofile --norc {0}
+        env:
+          WINEDLLOVERRIDES: mscoree,mshtml=;winemenubuilder.exe=d;d3d12,d3d12core=n
+          WINE_D3D_CONFIG: renderer=no3d
+          # VK_DRIVER_FILES (set at install) names lavapipe alone; the run
+          # below gives it to cesium-shader's binaries only. lavapipe lacks residencyNonResidentStrict, so vkd3d-proton caps
+          # it at feature level 11_1, and FP32 denormal controls, so at shader
+          # model 6.0; cesium-shader's device tests need 12_0 and 6.6. These make
+          # vkd3d-proton report them anyway: a test that depends on FP32
+          # denormals or tiled-resource behaviour may differ from hardware
+          # here (the Windows job runs the same tests on WARP).
+          VKD3D_FEATURE_LEVEL: "12_0"
+          VKD3D_SHADER_MODEL: "6_6"
+          VKD3D_SHADER_CACHE_PATH: "0"
+        run: |
+          set +e -u
+          expected="$(wc -l < "$RUNNER_TEMP/tests.tsv")"
+          if [ "$expected" -eq 0 ]; then
+            echo "::error::no test binaries found"
+            exit 1
+          fi
+          ran=0
+          table="| Test binary | Exit | Passed | Failed | Ignored | Skipped |"$'\n'"|---|---|---|---|---|---|"
+          bad=()
+          # lavapipe is the D3D12 device for cesium-shader's binaries alone: their
+          # GPU tests make their own SM 6.6 device and need one. Every other
+          # binary runs with no Vulkan driver, as on a machine without a
+          # supported GPU: cesium's host device refuses lavapipe (it lacks
+          # VK_KHR_fragment_shader_barycentric, so vkd3d-proton reports no
+          # SV_Barycentrics and turns its mesh shaders off as well), and in a
+          # test binary that refusal panics.
+          # Skipped on lavapipe: cesium-shader tests whose "hardware" checks
+          # expect a real GPU's results. Under this Wine's DXGI every device
+          # looks the same, so lavapipe passes for the hardware adapter:
+          shader_skips=(
+            # WaveSize(32): lavapipe's only subgroup size is 8.
+            emit::buffer_tests::gpu::a7_mbcnt_all_ones_fast_path_eliminates_countbits
+            # max/min of +0 and -0: lavapipe's zero sign differs from a GPU's.
+            emit::buffer_tests::gpu::host_float_tests::fmax_fmin_bit0_matches_baseline_across_edge_cases
+            emit::buffer_tests::gpu::host_float_tests::med3_bit2_matches_baseline_for_all_permutations_and_edge_cases
+            # Point samples at lod 0.5: lavapipe reads another level than a GPU.
+            emit::buffer_tests::gpu::point_samples_on_a_texel_edge_read_the_texel_after_it
+          )
+          while IFS=$'\t' read -r manifest exe; do
+            name="$(basename "$exe")"
+            log="$RUNNER_TEMP/$name.log"
+            echo "::group::$name"
+            if [[ "$manifest" == */crates/cesium-shader/Cargo.toml ]]; then
+              device=()
+              args=(--exact)
+              for t in "${shader_skips[@]}"; do args+=(--skip "$t"); done
+            else
+              device=(VK_LOADER_DRIVERS_DISABLE='*')
+              args=()
+            fi
+            (cd "$(dirname "$manifest")" &&
+              env "${device[@]}" CARGO_MANIFEST_DIR="$PWD" wine "$exe" "${args[@]}") > "$log" 2>&1
+            code=$?
+            # A test binary's output is untrusted text: stop workflow-command
+            # processing while it is replayed (the token is unguessable).
+            token="$(openssl rand -hex 16)"
+            echo "::stop-commands::$token"
+            cat "$log"
+            echo "::$token::"
+            echo "::endgroup::"
+            ran=$((ran + 1))
+            result="$(grep '^test result: ' "$log")"
+            count() { sed -n "s/.* \([0-9]*\) $1.*/\1/p" <<< "$result"; }
+            if [ -n "$result" ]; then
+              row="| $name | $code | $(count passed) | $(count failed) | $(count ignored) | $(count filtered) |"
+            else
+              row="| $name | $code | no test result line | | | |"
+            fi
+            table+=$'\n'"$row"
+            if [ "$code" -ne 0 ] || ! grep -q '^test result: ok\.' "$log"; then
+              echo "::error::$name: exit $code; ${result:-no test result line}"
+              bad+=("$name")
+            fi
+          done < "$RUNNER_TEMP/tests.tsv"
+          wineserver -k
+          echo "$table"
+          echo "$table" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$ran" -lt "$expected" ]; then
+            echo "::error::ran $ran of $expected test binaries"
+            exit 1
+          fi
+          if [ ${#bad[@]} -ne 0 ]; then
+            echo "Failed under Wine: ${bad[*]}"
+            exit 1
+          fi

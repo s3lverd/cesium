@@ -1,0 +1,16 @@
+# Default code owner for this repository.
+* @s3lverd
+
+# Supply chain, CI, build scripts, and Windows pipeline blob scoping.
+/.github/ @s3lverd
+**/.cargo/ @s3lverd
+/Cargo.lock @s3lverd
+**/Cargo.toml @s3lverd
+**/build.rs @s3lverd
+/crates/cesium-gpu/src/pipeline/blobs.rs @s3lverd
+
+# Shader translator changes (Cache: PARTIAL/FULL).
+/crates/cesium-shader/ @s3lverd
+
+# Ownership rules themselves.
+/.github/CODEOWNERS @s3lverd

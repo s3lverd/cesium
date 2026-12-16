@@ -1,0 +1,680 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0 or v0.1.0-rc.1)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and upload artifacts without creating a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+      draft:
+        description: "Create the GitHub Release as a draft"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark as pre-release (auto detects '-' suffix in tag)"
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+      include_agility_sdk:
+        description: "Bundle SHA-256-verified Microsoft Direct3D 12 Agility SDK 1.620.2"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  AGILITY_SDK_VERSION: "1.620.2"
+  AGILITY_SDK_SHA256: "70489669c2bbeaf318b62d72b0ac3e753d521387bfc848c9763791c4e920bfcc"
+
+jobs:
+  preflight:
+    name: Validate Tag, Compliance & Cache Impact
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      pack_version: ${{ steps.meta.outputs.pack_version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      commit_iso: ${{ steps.meta.outputs.commit_iso }}
+      branch: ${{ steps.meta.outputs.branch }}
+      prev_tag: ${{ steps.meta.outputs.prev_tag }}
+      cache_impact: ${{ steps.meta.outputs.cache_impact }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      is_dry_run: ${{ steps.meta.outputs.is_dry_run }}
+      include_agility_sdk: ${{ steps.meta.outputs.include_agility_sdk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Clean-room and Markdown XML checks
+        run: |
+          python3 tools/compliance/check_cleanroom.py
+          python3 tools/markdown-xml/check_markdown_xml.py
+
+      - name: Compute release metadata and shader cache impact
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_AGILITY: ${{ inputs.include_agility_sdk }}
+          REPO_DRAFT_VAR: ${{ vars.RELEASE_AS_DRAFT }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          event = os.environ["EVENT_NAME"]
+          tag = os.environ["REF_NAME"] if event == "push" else os.environ["INPUT_TAG"].strip()
+
+          m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?", tag)
+          if not m:
+              print(f"::error::Release tag '{tag}' must match vMAJOR.MINOR.PATCH[-prerelease] (e.g. v0.1.0 or v0.1.0-rc.1).", file=sys.stderr)
+              sys.exit(1)
+
+          major, minor, patch, pre = m.group(1), m.group(2), m.group(3), m.group(4)
+          # cesium-pack requires a dotted numeric version (e.g. 0.1.0 or 0.1.0.2).
+          pack_version = f"{major}.{minor}.{patch}"
+          if pre:
+              nums = re.findall(r"\d+", pre)
+              if nums:
+                  pack_version = f"{pack_version}.{nums[-1]}"
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          short_sha = git("rev-parse", "--short=12", "HEAD")
+          commit_iso = git("show", "-s", "--format=%cI", "HEAD")
+          branch = "main" if event == "push" else git("rev-parse", "--abbrev-ref", "HEAD")
+
+          # Find the most recent reachable prior v* tag.
+          tags = git("tag", "--merged", "HEAD", "--sort=-v:refname", "v*").splitlines()
+          prev_tag = next((t for t in tags if t and t != tag), "")
+
+          # Classify shader/pipeline cache impact per docs/releases.md.
+          if not prev_tag:
+              cache_impact = "INITIAL"
+          else:
+              changed = git("diff", "--name-only", f"{prev_tag}..HEAD").splitlines()
+              full_files = {
+                  "crates/cesium-gpu/src/shader_cache.rs",
+                  "crates/cesium-gpu/src/descriptor/host.rs",
+              }
+              aux_shader = {
+                  "crates/cesium-shader/src/buffer_tests.rs",
+                  "crates/cesium-shader/src/host.rs",
+                  "crates/cesium-shader/src/validator.rs",
+              }
+              impact = "NONE"
+              for p in changed:
+                  if p in full_files:
+                      impact = "FULL"
+                      break
+                  if p.startswith("crates/cesium-shader/src/"):
+                      if p in aux_shader:
+                          continue
+                      if p.startswith("crates/cesium-shader/src/emit/by_hash/") or p in (
+                          "crates/cesium-shader/src/emit/sites/table.rs",
+                          "crates/cesium-shader/src/emit/rect.rs",
+                      ):
+                          impact = "PARTIAL"
+                      else:
+                          impact = "FULL"
+                          break
+                  elif p == "crates/cesium-gpu/src/shader_replace.rs" or p.startswith(
+                      ("crates/cesium-gpu/src/pipeline/", "crates/cesium-gpu/src/descriptor/")
+                  ):
+                      if impact == "NONE":
+                          impact = "PARTIAL"
+              cache_impact = impact
+
+          if event == "push":
+              is_dry_run = "false"
+              is_draft = "true" if os.environ.get("REPO_DRAFT_VAR", "").lower() == "true" else "false"
+              is_prerelease = "true" if pre else "false"
+              include_agility = "true"
+          else:
+              is_dry_run = "true" if os.environ.get("INPUT_DRY_RUN", "true").lower() == "true" else "false"
+              is_draft = "true" if os.environ.get("INPUT_DRAFT", "false").lower() == "true" else "false"
+              pre_mode = os.environ.get("INPUT_PRERELEASE", "auto").lower()
+              if pre_mode == "auto":
+                  is_prerelease = "true" if pre else "false"
+              else:
+                  is_prerelease = "true" if pre_mode == "true" else "false"
+              include_agility = "true" if os.environ.get("INPUT_AGILITY", "true").lower() == "true" else "false"
+
+          out = {
+              "tag": tag,
+              "pack_version": pack_version,
+              "short_sha": short_sha,
+              "commit_iso": commit_iso,
+              "branch": branch,
+              "prev_tag": prev_tag,
+              "cache_impact": cache_impact,
+              "is_prerelease": is_prerelease,
+              "is_draft": is_draft,
+              "is_dry_run": is_dry_run,
+              "include_agility_sdk": include_agility,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for k, v in out.items():
+                  fh.write(f"{k}={v}\n")
+                  print(f"{k}={v}")
+          PY
+
+  build-windows:
+    name: Build Windows Release (x86-64-v3 + Launcher + Setup)
+    needs: preflight
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache root Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win-v3
+
+      - name: Cache launcher Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher -> target
+          key: release-launcher-win
+
+      - name: Build portable x86-64-v3 engine binaries (release + diagnostics)
+        shell: pwsh
+        env:
+          CESIUM_BUILD: ${{ needs.preflight.outputs.tag }}
+          CESIUM_COMMIT: ${{ needs.preflight.outputs.short_sha }}
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\engine" | Out-Null
+
+          Write-Host "Building cesium.exe ($env:CESIUM_BUILD, x86-64-v3)..."
+          cargo build --locked --release -p cesium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath "target\release\cesium.exe" -Destination "$env:RUNNER_TEMP\engine\cesium.exe" -Force
+
+          Write-Host "Building cesium-diag.exe ($env:CESIUM_BUILD, x86-64-v3, diagnostics)..."
+          cargo build --locked --release -p cesium --features diagnostics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath "target\release\cesium.exe" -Destination "$env:RUNNER_TEMP\engine\cesium-diag.exe" -Force
+
+      - name: Test and build Cesium launcher, packer, and remover
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location launcher
+          try {
+            Write-Host "Running launcher workspace tests..."
+            cargo test --locked --workspace
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Write-Host "Building Cesium.exe launcher stub..."
+            cargo build --locked --release --target x86_64-pc-windows-msvc --bin Cesium
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Write-Host "Building cesium-pack.exe..."
+            cargo build --locked --release -p cesium-pack
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            if (Test-Path -LiteralPath "remover\Cargo.toml") {
+              Write-Host "Building standalone Remove Cesium.exe..."
+              cargo build --locked --release --target x86_64-pc-windows-msvc -p cesium-remover --bin remove-cesium
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Fetch and verify Microsoft Direct3D 12 Agility SDK
+        if: needs.preflight.outputs.include_agility_sdk == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nupkg = "$env:RUNNER_TEMP\agility.nupkg"
+          $url = "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/$env:AGILITY_SDK_VERSION"
+
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $nupkg $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Agility SDK NuGet package" }
+
+          $actual = (Get-FileHash -LiteralPath $nupkg -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:AGILITY_SDK_SHA256) {
+            throw "Agility SDK SHA-256 mismatch: expected $env:AGILITY_SDK_SHA256, got $actual"
+          }
+
+          @'
+          import os, zipfile
+          dst = os.path.join(os.environ['RUNNER_TEMP'], 'agility')
+          os.makedirs(dst, exist_ok=True)
+          wanted = {
+              'build/native/bin/x64/D3D12Core.dll': 'D3D12Core.dll',
+              'build/native/bin/x64/d3d12SDKLayers.dll': 'd3d12SDKLayers.dll',
+              'LICENSE.txt': 'LICENSE.txt',
+          }
+          with zipfile.ZipFile(os.path.join(os.environ['RUNNER_TEMP'], 'agility.nupkg')) as zf:
+              for src, out_name in wanted.items():
+                  with zf.open(src) as r, open(os.path.join(dst, out_name), 'wb') as w:
+                      w.write(r.read())
+          print('Extracted verified Agility SDK runtime:', sorted(os.listdir(dst)))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage runtime, pack installer, and build Windows release archives
+        shell: pwsh
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          PACK_VERSION: ${{ needs.preflight.outputs.pack_version }}
+          SHORT_SHA: ${{ needs.preflight.outputs.short_sha }}
+          COMMIT_ISO: ${{ needs.preflight.outputs.commit_iso }}
+          BRANCH: ${{ needs.preflight.outputs.branch }}
+          CACHE_IMPACT: ${{ needs.preflight.outputs.cache_impact }}
+          INCLUDE_AGILITY: ${{ needs.preflight.outputs.include_agility_sdk }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageRoot = "$env:RUNNER_TEMP\stage"
+          $cesiumDir = "$stageRoot\Cesium"
+          $binDir = "$cesiumDir\bin"
+          $outDir = "$env:RUNNER_TEMP\release-windows"
+          $engineOutDir = "$env:RUNNER_TEMP\engine-handoff"
+
+          New-Item -ItemType Directory -Force -Path $binDir, $outDir, $engineOutDir | Out-Null
+
+          $stubExe = "launcher\target\x86_64-pc-windows-msvc\release\Cesium.exe"
+          $packExe = "launcher\target\release\cesium-pack.exe"
+          $engineExe = "$env:RUNNER_TEMP\engine\cesium.exe"
+          $diagExe = "$env:RUNNER_TEMP\engine\cesium-diag.exe"
+
+          $engineHash = (Get-FileHash -LiteralPath $engineExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $buildTxt = @(
+            "Cesium $env:TAG"
+            "Commit: $env:SHORT_SHA"
+            "Built: $env:COMMIT_ISO"
+            "Target: x86-64-v3 (Windows x64)"
+            "Cache Impact: $env:CACHE_IMPACT"
+            "cesium.exe SHA-256: $engineHash"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText("$cesiumDir\BUILD.txt", "$buildTxt`n", [System.Text.UTF8Encoding]::new($false))
+
+          Copy-Item -LiteralPath $stubExe -Destination "$cesiumDir\Cesium.exe" -Force
+          Copy-Item -LiteralPath $engineExe -Destination "$binDir\cesium.exe" -Force
+          Copy-Item -LiteralPath "LICENSE" -Destination "$cesiumDir\LICENSE" -Force
+          Copy-Item -LiteralPath "CREDITS.md" -Destination "$cesiumDir\CREDITS.md" -Force
+          if (Test-Path -LiteralPath "locales") {
+            Copy-Item -Path "locales" -Destination "$cesiumDir\locales" -Recurse -Force
+          }
+
+          if ($env:INCLUDE_AGILITY -eq "true") {
+            $d3d12Dir = "$binDir\D3D12"
+            New-Item -ItemType Directory -Force -Path $d3d12Dir | Out-Null
+            Copy-Item -Path "$env:RUNNER_TEMP\agility\*" -Destination $d3d12Dir -Force
+          }
+
+          # Hand off engine binary + BUILD.txt for the Linux/Proton packaging job.
+          Copy-Item -LiteralPath $engineExe -Destination "$engineOutDir\cesium.exe" -Force
+          Copy-Item -LiteralPath "$cesiumDir\BUILD.txt" -Destination "$engineOutDir\BUILD.txt" -Force
+
+          # 1. Single-file Windows setup installer.
+          $setupOut = "$outDir\Cesium-Setup-$env:TAG.exe"
+          & $packExe `
+            --stub $stubExe `
+            --runtime $cesiumDir `
+            --out $setupOut `
+            --version $env:PACK_VERSION `
+            --commit $env:SHORT_SHA `
+            --branch $env:BRANCH `
+            --built-at $env:COMMIT_ISO
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 2. Optional standalone cleanup tool (built when launcher/remover is present).
+          $removerExe = "launcher\target\x86_64-pc-windows-msvc\release\remove-cesium.exe"
+          if (Test-Path -LiteralPath $removerExe) {
+            Copy-Item -LiteralPath $removerExe -Destination "$outDir\Remove-Cesium-$env:TAG.exe" -Force
+          }
+
+          # 3. Portable, Update, and Diagnostics ZIP archives (deterministic forward-slash paths).
+          @'
+          import os, pathlib, zipfile
+
+          stage_root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'stage'
+          cesium_dir = stage_root / 'Cesium'
+          out_dir = pathlib.Path(os.environ['RUNNER_TEMP']) / 'release-windows'
+          tag = os.environ['TAG']
+          diag_exe = pathlib.Path(os.environ['RUNNER_TEMP']) / 'engine' / 'cesium-diag.exe'
+
+          def zip_tree(zip_path: pathlib.Path, pairs: list[tuple[pathlib.Path, str]]):
+              with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                  for src, arc in sorted(pairs, key=lambda x: x[1]):
+                      zf.write(src, arc)
+
+          # Portable FULL ZIP (top-level Cesium/ folder)
+          portable_files = [
+              (p, p.relative_to(stage_root).as_posix())
+              for p in cesium_dir.rglob('*') if p.is_file()
+          ]
+          zip_tree(out_dir / f'cesium-{tag}-windows-x64-portable.zip', portable_files)
+
+          # Drop-in UPDATE ZIP (replaces launcher, engine, locales, and BUILD.txt without touching user data)
+          update_files = [
+              (cesium_dir / 'Cesium.exe', 'Cesium.exe'),
+              (cesium_dir / 'bin' / 'cesium.exe', 'bin/cesium.exe'),
+              (cesium_dir / 'BUILD.txt', 'BUILD.txt'),
+          ]
+          locales_dir = cesium_dir / 'locales'
+          if locales_dir.is_dir():
+              for p in locales_dir.rglob('*'):
+                  if p.is_file():
+                      update_files.append((p, p.relative_to(cesium_dir).as_posix()))
+          zip_tree(out_dir / f'cesium-{tag}-windows-x64-update.zip', update_files)
+
+          # Diagnostics binary ZIP
+          diag_files = [
+              (diag_exe, 'bin/cesium-diag.exe'),
+              (cesium_dir / 'BUILD.txt', 'BUILD.txt'),
+          ]
+          zip_tree(out_dir / f'cesium-{tag}-windows-x64-diag.zip', diag_files)
+          print('Created Windows release assets:', sorted(p.name for p in out_dir.iterdir()))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: ${{ runner.temp }}/release-windows/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload engine binary for Linux/Proton packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-handoff
+          path: ${{ runner.temp }}/engine-handoff/*
+          retention-days: 1
+          if-no-files-found: error
+
+  build-linux:
+    name: Package Linux/Proton Release ZIP
+    needs: [preflight, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download engine binary
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-handoff
+          path: ${{ runner.temp }}/engine-handoff
+
+      - name: Build and verify Linux/Proton release ZIP
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/linux-stage/cesium-${TAG}-linux-proton"
+          out="$RUNNER_TEMP/release-linux"
+          mkdir -p "$stage/bin" "$stage/linux" "$out"
+
+          cp "$RUNNER_TEMP/engine-handoff/cesium.exe" "$stage/bin/cesium.exe"
+          cp "$RUNNER_TEMP/engine-handoff/BUILD.txt" "$stage/BUILD.txt"
+          cp LICENSE CREDITS.md "$stage/"
+          if [ -d locales ]; then
+            cp -R locales "$stage/locales"
+          fi
+
+          # Ship Linux runtime scripts and example config, excluding test fixtures.
+          for f in linux/*.sh linux/config.example.env linux/screensaver-inhibit.py; do
+            [ -f "$f" ] && cp "$f" "$stage/linux/"
+          done
+          chmod 755 "$stage"/linux/*.sh
+
+          archive="$out/cesium-${TAG}-linux-proton.zip"
+          (cd "$RUNNER_TEMP/linux-stage" && zip -q -9 -r "$archive" "cesium-${TAG}-linux-proton")
+
+          python3 tools/release/fix_linux_zip_permissions.py "$archive" --fix
+          python3 tools/release/fix_linux_zip_permissions.py "$archive" --check
+
+      - name: Upload Linux/Proton release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: ${{ runner.temp }}/release-linux/*
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Checksums, Attestations & GitHub Release
+    needs: [preflight, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools/markdown-xml
+            .github/release-notes
+          persist-credentials: false
+
+      - name: Download Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: dist
+
+      - name: Download Linux/Proton asset
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          rm -f dist/SHA256SUMS.txt
+          (cd dist && LC_ALL=C sha256sum -- * | sort -k2) > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Generate build provenance attestations
+        if: needs.preflight.outputs.is_dry_run != 'true'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
+
+      - name: Assemble and XML-validate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          PREV_TAG: ${{ needs.preflight.outputs.prev_tag }}
+          SHORT_SHA: ${{ needs.preflight.outputs.short_sha }}
+          CACHE_IMPACT: ${{ needs.preflight.outputs.cache_impact }}
+          INCLUDE_AGILITY: ${{ needs.preflight.outputs.include_agility_sdk }}
+          IS_DRY_RUN: ${{ needs.preflight.outputs.is_dry_run }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+
+          tag = os.environ["TAG"]
+          prev_tag = os.environ["PREV_TAG"]
+          short_sha = os.environ["SHORT_SHA"]
+          cache_impact = os.environ["CACHE_IMPACT"]
+          include_agility = os.environ["INCLUDE_AGILITY"] == "true"
+          repo = os.environ["GITHUB_REPOSITORY"]
+          dist = pathlib.Path("dist")
+
+          cache_desc = {
+              "INITIAL": "Initial release (first launch compiles shader and PSO caches from your game files).",
+              "NONE": "No shader or pipeline recompile required; existing `cache\\` stays valid.",
+              "PARTIAL": "Scoped shader/pipeline changes; unaffected cached shaders and driver PSO blobs are reused.",
+              "FULL": "Core shader translator or pipeline cache key changed; first launch rebuilds affected caches automatically.",
+          }.get(cache_impact, cache_impact)
+
+          files = sorted(p.name for p in dist.iterdir() if p.is_file())
+          rows = []
+          for name in files:
+              if name.startswith("Cesium-Setup-"):
+                  rows.append(f"| `{name}` | Windows single-file installer + GUI launcher (recommended for Windows) |")
+              elif name.endswith("-windows-x64-portable.zip"):
+                  rows.append(f"| `{name}` | Portable Windows folder (`Cesium\\`) — extract and run `Cesium.exe` |")
+              elif name.endswith("-windows-x64-update.zip"):
+                  rows.append(f"| `{name}` | Drop-in Windows update — extract over an existing `Cesium\\` folder |")
+              elif name.endswith("-linux-proton.zip"):
+                  rows.append(f"| `{name}` | Linux / SteamOS / Proton bundle (`linux/*.sh` + `bin/cesium.exe`) |")
+              elif name.endswith("-windows-x64-diag.zip"):
+                  rows.append(f"| `{name}` | Diagnostics engine build (`bin/cesium-diag.exe`) for bug reports |")
+              elif name.startswith("Remove-Cesium-"):
+                  rows.append(f"| `{name}` | Standalone Windows cleanup tool (no WebView2 required) |")
+              elif name == "SHA256SUMS.txt":
+                  rows.append(f"| `{name}` | SHA-256 checksums for all assets in this release |")
+
+          agility_note = (
+              "Microsoft Direct3D 12 Agility SDK `1.620.2` (`bin\\D3D12\\`) is bundled."
+              if include_agility
+              else "Agility SDK is not bundled in this build; place `D3D12\\D3D12Core.dll` beside `cesium.exe` if needed."
+          )
+
+          # Fetch GitHub auto-generated categorized changelog (uses .github/release.yml).
+          generated = ""
+          if os.environ["IS_DRY_RUN"] != "true":
+              cmd = [
+                  "gh", "api", f"repos/{repo}/releases/generate-notes",
+                  "-f", f"tag_name={tag}",
+              ]
+              if prev_tag:
+                  cmd.extend(["-f", f"previous_tag_name={prev_tag}"])
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              if proc.returncode == 0:
+                  generated = json.loads(proc.stdout).get("body", "").strip()
+
+          sums = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+
+          custom_notes_path = pathlib.Path(".github/release-notes") / f"{tag}.md"
+          custom_notes = (
+              custom_notes_path.read_text(encoding="utf-8").strip()
+              if custom_notes_path.is_file()
+              else ""
+          )
+
+          parts = []
+          if custom_notes:
+              parts.extend([custom_notes, ""])
+          parts.extend([
+              f"**Shader / Pipeline Cache Impact:** `{cache_impact}` — {cache_desc}",
+              f"**Build:** `{tag}` (`{short_sha}`, portable `x86-64-v3`). {agility_note}",
+              "",
+              "## Downloads",
+              "",
+              "| File | Purpose |",
+              "|---|---|",
+              *rows,
+              "",
+              "> **Notes:** Bring your own unpacked Xbox Series game folder (`MicrosoftGame.config`). "
+              "Optional upscaler runtimes (`dlss\\`, `fsr\\`) can be placed under `bin\\` if desired. "
+              "Release executables are unsigned; on Windows SmartScreen, choose **More info -> Run anyway** after verifying the SHA-256 below.",
+          ])
+
+          if generated:
+              parts.extend(["", "## Changelog", "", generated])
+
+          parts.extend([
+              "",
+              "## Verification (SHA-256)",
+              "",
+              "```text",
+              sums,
+              "```",
+              "",
+              "PowerShell: `Get-FileHash .\\<file> -Algorithm SHA256` — Linux: `sha256sum -c SHA256SUMS.txt`",
+          ])
+
+          body = "\n".join(parts) + "\n"
+          pathlib.Path("RELEASE_NOTES.md").write_text(body, encoding="utf-8")
+          PY
+
+          python3 tools/markdown-xml/check_markdown_xml.py RELEASE_NOTES.md
+
+      - name: Upload dry-run bundle artifact
+        if: needs.preflight.outputs.is_dry_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-${{ needs.preflight.outputs.tag }}
+          path: |
+            dist/*
+            RELEASE_NOTES.md
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Dry-run job summary
+        if: needs.preflight.outputs.is_dry_run == 'true'
+        run: |
+          {
+            echo "## Release Dry-Run Succeeded (${{ needs.preflight.outputs.tag }})"
+            echo ""
+            cat RELEASE_NOTES.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub Release
+        if: needs.preflight.outputs.is_dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          IS_DRAFT: ${{ needs.preflight.outputs.is_draft }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          title="Cesium ${TAG}"
+          args=(--title "$title" --notes-file RELEASE_NOTES.md)
+          if [ "$IS_DRAFT" = "true" ]; then
+            args+=(--draft)
+          fi
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" "${args[@]}"
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" "${args[@]}"
+          fi
